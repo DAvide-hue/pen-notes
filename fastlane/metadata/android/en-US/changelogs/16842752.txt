@@ -1,0 +1,1 @@
+First public release: pens, highlighter, eraser and scribble to erase, lasso, hold-to-snap shapes you can resize, page layouts, tidy pages, editable charts, PDF import and export, typing with the keyboard right on the page (accents, suggestions and swipe typing included), imports from other apps, optional Google Drive sync and a short tour of it all.

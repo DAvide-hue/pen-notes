@@ -1,0 +1,104 @@
+# Pen Notes
+
+Handwritten notebooks for Android tablets, the Mac, Linux and Windows, free and open source: no
+account, no subscription, no ads, no tracking.
+
+![Pen Notes](fastlane/metadata/android/en-US/images/phoneScreenshots/1.png)
+
+## What it does
+
+**Writing**
+- Felt pen, fountain pen and calligraphy brush, with pressure (active pens on Android).
+- Highlighter that never gets darker where it overlaps, in any colour, and faded ink colours.
+- Eraser for whole strokes or just the ink under it, and **scribble to erase**: scratch back and
+  forth over writing and it's gone (Undo brings it back).
+- Lasso to select, move, resize, recolour, copy and paste ink, also from one page to another.
+- **Hold to snap**: draw a line, circle, ellipse, triangle, rectangle or polygon and keep the pen
+  still, and it becomes a clean shape. Keep holding and move to change its size or form (a circle becomes an
+  ellipse, a rectangle a square), with its size in centimetres next to the pen.
+- Ruler and laser pointer.
+- **Typed text**: pick the T tool, tap the page and type, with headings, bullets and to-do boxes.
+  On Android the on-screen keyboard works fully (accents, suggestions, swipe typing, dictation).
+- "Pen only" on Android: the pen writes, fingers scroll and zoom, a resting hand does nothing.
+
+**Pages**
+- Blank, lined, squared or dotted paper in several colours, one page or two side by side.
+- Ready-made layouts: Cornell notes, daily, weekly and monthly planners, to-do lists, habit and
+  budget trackers, meeting notes, lab reports, kanban boards, mind maps, music staves, millimetre
+  and isometric paper and more.
+- **Tidy pages**: crooked lines are levelled, lined up and evenly spaced (on the rules on lined
+  paper), drawings keep their place. From the ••• menu, or by itself when you turn the page.
+- Editable charts: function plots, Bode, Nyquist, step response, pole–zero, root locus and phase
+  portraits, with your own colours and trajectories.
+- My symbols: draw Σ, α, ∫ or a logo once, insert it anywhere.
+
+**Bringing notes in and out**
+- Import PDFs and write on them; export notebooks as PDF.
+- Import notes from other apps through the files they export: PDF, SVG drawings (for example from
+  MyScript Notes / Nebo), pictures (long scrolls are cut into pages), Xournal++, InkML, Evernote
+  (.enex), Google Keep (Takeout), Word, OpenDocument, Markdown, HTML, text and ZIP archives. For
+  formats that are closed, the app says how to export them from the app that made them.
+- Optional sync between devices through your own Google Drive, by itself once it's set up (see
+  [GOOGLE-DRIVE.md](GOOGLE-DRIVE.md)).
+
+A short tour shows all this the first time the app opens ("Tour of the app" brings it back).
+
+## Install
+
+- **Android** (8.0 or newer): from F-Droid once it's there, or the APK from the Releases page.
+- **Mac** (macOS 11 or newer): build it as below. The app isn't notarised by Apple, so the first
+  time right-click it and choose Open.
+- **Linux** (64-bit PC, glibc 2.28 or newer): unpack `pen-notes-linux-x86_64.tar.gz` and run
+  `./install.sh` (it adds Pen Notes to the applications menu, for your user only).
+- **Windows** (10 or 11, 64-bit): unpack `pen-notes-windows-x86_64.zip` and open `Pen Notes.exe`.
+  The app isn't signed, so the first time Windows may say "Windows protected your PC": choose
+  "More info" › "Run anyway".
+
+## Build from source
+
+You need [Rust](https://rustup.rs).
+
+**Mac**
+
+    sh make-mac-app.sh            # makes dist/Pen Notes.app
+
+**Android** (needs the Android SDK with build-tools, NDK 27, a Java JDK,
+`rustup target add aarch64-linux-android` and `cargo install cargo-apk --version 0.10.0 --locked`)
+
+    sh android/build-apk.sh       # makes dist/PenNotes.apk
+
+The release key is not part of this repository: without it the script signs with a throwaway key,
+which is fine for trying the app out. See [ANDROID.md](ANDROID.md).
+
+**Linux and Windows**
+
+    sh make-linux.sh              # makes dist/pen-notes-linux-x86_64.tar.gz
+    sh make-windows.sh            # makes dist/pen-notes-windows-x86_64.zip
+
+On Linux, `make-linux.sh` uses the normal compiler. From a Mac both scripts cross-compile with
+[zig](https://ziglang.org): `brew install zig`, `cargo install cargo-zigbuild --locked` and
+`rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-gnu`. On Windows itself,
+`cargo build --release` makes `target\release\pen_notes.exe`.
+
+The icons (Mac, Android, Linux, Windows and the store) are drawn by `examples/make_icon.rs`.
+
+## Privacy
+
+Notes stay on your device. Nothing is sent anywhere unless you turn on Google Drive sync, which only
+sees the "Pen Notes" folder it makes in your own Drive. The Android app asks for internet (for that
+sync) and for access to your files (to import PDFs and other notes).
+
+## License
+
+Pen Notes is free software: you can share it and change it under the terms of the
+[GNU General Public License](LICENSE), version 3 or (at your choice) any later version. It comes
+with no warranty. If you give a changed version to others, you must share its source code under the
+same licence, so Pen Notes and every copy of it stay free.
+
+`vendor/winit` is a copy of
+[winit](https://github.com/rust-windowing/winit) 0.30.13 (Apache-2.0) that also tells pens from
+fingers on Android.
+
+MyScript, Nebo, GoodNotes, Notability, OneNote, Evernote, Google Keep, Google Drive and the other
+names above are trademarks of their owners. Pen Notes is an independent project, not affiliated
+with or endorsed by any of them; it only reads files those apps export.

@@ -1,0 +1,31 @@
+Pen Notes is a notebook for writing and drawing with a pen or your finger. It is free and open source: no account, no subscription, no ads, no tracking.
+
+<b>Writing</b>
+<ul>
+<li>Felt pen, fountain pen and calligraphy brush, with pressure on active pens.</li>
+<li>A highlighter that never gets darker where it overlaps, and faded ink colours.</li>
+<li>Eraser for whole strokes or just the ink under it. Scribble over writing to erase it.</li>
+<li>Lasso: select, move, resize, recolour, copy and paste, also to another page.</li>
+<li>Hold to snap: draw a shape and keep the pen still to make it clean; keep holding and move to change its size or form.</li>
+<li>Type with the keyboard right on the page: headings, lists and to-do boxes.</li>
+<li>Ruler and laser pointer.</li>
+<li>Pen only: the pen writes, fingers scroll and zoom, a resting hand does nothing.</li>
+</ul>
+
+<b>Pages</b>
+<ul>
+<li>Blank, lined, squared or dotted paper; one page or two side by side; dark mode.</li>
+<li>Ready-made layouts: Cornell notes, planners, to-do lists, trackers, meeting notes, music staves and more.</li>
+<li>Tidy pages: crooked lines are levelled, lined up and evenly spaced, by hand or each time you turn the page.</li>
+<li>Editable charts: function plots, Bode, Nyquist, step response, pole-zero, root locus and phase portraits.</li>
+<li>My symbols: draw a symbol once, insert it anywhere.</li>
+</ul>
+
+<b>Your notes, in and out</b>
+<ul>
+<li>Write on imported PDFs and export notebooks as PDF.</li>
+<li>Bring notes over from other apps through the files they export: PDF, SVG, pictures, Xournal++, InkML, Evernote, Google Keep, Word, OpenDocument, Markdown, HTML and text.</li>
+<li>Optional sync between your devices through your own Google Drive.</li>
+</ul>
+
+Notes stay on your device unless you turn on Google Drive sync, which only sees the folder it makes in your Drive.

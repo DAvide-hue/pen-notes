@@ -1,0 +1,31 @@
+Pen Notes è un quaderno per scrivere e disegnare con la penna o con il dito. È gratis e open source: niente account, niente abbonamenti, niente pubblicità, niente tracciamento.
+
+<b>Scrivere</b>
+<ul>
+<li>Pennarello, stilografica e pennino calligrafico, con la pressione delle penne attive.</li>
+<li>Un evidenziatore che non diventa più scuro dove si sovrappone, e colori sfumati.</li>
+<li>Gomma per tratti interi o solo per l'inchiostro sotto. Scarabocchia sopra la scrittura per cancellarla.</li>
+<li>Lazo: seleziona, sposta, ridimensiona, ricolora, copia e incolla, anche su un'altra pagina.</li>
+<li>Tieni premuto per le forme: disegna una forma e tieni ferma la penna per renderla pulita; continua a tenere e muovi per cambiarne dimensione o forma.</li>
+<li>Scrivi con la tastiera direttamente sulla pagina: titoli, elenchi e caselle da spuntare.</li>
+<li>Righello e puntatore laser.</li>
+<li>Solo penna: la penna scrive, le dita scorrono e zoomano, la mano appoggiata non fa nulla.</li>
+</ul>
+
+<b>Pagine</b>
+<ul>
+<li>Carta bianca, a righe, a quadretti o a puntini; una pagina o due affiancate; tema scuro.</li>
+<li>Modelli pronti: appunti Cornell, agende, liste di cose da fare, tracker, verbali, pentagrammi e altro.</li>
+<li>Pagine in ordine: le righe storte vengono raddrizzate, allineate e spaziate in modo uniforme, a mano o ogni volta che giri pagina.</li>
+<li>Grafici modificabili: funzioni, Bode, Nyquist, risposta al gradino, poli e zeri, luogo delle radici e ritratti di fase.</li>
+<li>I miei simboli: disegna un simbolo una volta e inseriscilo dove vuoi.</li>
+</ul>
+
+<b>I tuoi appunti, dentro e fuori</b>
+<ul>
+<li>Scrivi sui PDF importati ed esporta i quaderni in PDF.</li>
+<li>Porta gli appunti dalle altre app con i file che esportano: PDF, SVG, immagini, Xournal++, InkML, Evernote, Google Keep, Word, OpenDocument, Markdown, HTML e testo.</li>
+<li>Sincronizzazione facoltativa tra i tuoi dispositivi con il tuo Google Drive.</li>
+</ul>
+
+Gli appunti restano sul tuo dispositivo, a meno che tu non attivi la sincronizzazione con Google Drive, che vede solo la cartella che crea nel tuo Drive.

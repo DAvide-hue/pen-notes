@@ -1,0 +1,48 @@
+# F-Droid build recipe for Pen Notes. How to publish (see also ANDROID.md):
+#  1. Make the GitHub repository public and tag the release commit:
+#     git tag v1.0.0 && git push --tags
+#  2. Fork https://gitlab.com/fdroid/fdroiddata, save this file there as
+#     metadata/com.craftanything.pennotes.yml and open a merge request. The F-Droid team checks
+#     it, builds the app from the tag and signs it with their own key.
+#     (Simpler: open an issue at https://gitlab.com/fdroid/rfp with the repository link and let
+#     them write the recipe; this file can help them.)
+# Store texts, icon and screenshots come from fastlane/metadata/android in the repository.
+Categories:
+  - Writing
+License: GPL-3.0-or-later
+SourceCode: https://github.com/DAvide-hue/pen-notes
+IssueTracker: https://github.com/DAvide-hue/pen-notes/issues
+
+AutoName: Pen Notes
+
+RepoType: git
+Repo: https://github.com/DAvide-hue/pen-notes.git
+
+Builds:
+  - versionName: 1.0.0
+    versionCode: 16842752
+    commit: v1.0.0
+    output: target/release/apk/PenNotes.apk
+    srclibs:
+      - rustup@1.28.2
+    build:
+      - bash $$rustup$$/rustup-init.sh -y --profile minimal --default-toolchain 1.99.1 --target
+        aarch64-linux-android
+      - source $HOME/.cargo/env
+      - cargo install cargo-apk --version 0.10.0 --locked
+      - keytool -genkeypair -keystore build.keystore -storepass android -keypass android -alias
+        build -keyalg RSA -keysize 2048 -validity 10000 -dname CN=build
+      - export CARGO_APK_RELEASE_KEYSTORE=$PWD/build.keystore CARGO_APK_RELEASE_KEYSTORE_PASSWORD=android
+      - export ANDROID_NDK_ROOT=$$NDK$$ ANDROID_HOME=$$SDK$$
+      - cargo apk build --release --lib
+    ndk: 27.3.13750724
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: 1.0.0
+CurrentVersionCode: 16842752
+
+AntiFeatures:
+  NonFreeNet:
+    en-US: Notebooks can be synced through Google Drive (optional, off until you set it up).
+    it: I quaderni possono essere sincronizzati con Google Drive (facoltativo, spento finché non lo imposti).

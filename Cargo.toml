@@ -1,0 +1,93 @@
+[package]
+name = "pen_notes"
+version = "1.0.0"
+edition = "2021"
+description = "Handwritten notebooks: pens, highlighter, eraser, lasso, pictures and smooth page turning"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+
+[lib]
+name = "pen_notes"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "pen_notes"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.37"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+miniz_oxide = "0.8"
+ureq = "3"
+# Reading PDF files (pure Rust, so it works on Mac and Android alike).
+hayro = "0.9"
+# Importing notes from other apps: zipped exports, Xournal++ files (gzip + XML), Evernote and
+# InkML (XML), pictures embedded as base64.
+flate2 = "1"
+quick-xml = "0.41"
+base64 = "0.23"
+# The local time zone, for dated planner pages.
+libc = "0.2"
+
+[build-dependencies]
+serde_json = "1"
+
+# Drawing the app icon (examples/make_icon.rs).
+[dev-dependencies]
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "accesskit", "wayland", "x11", "clipboard"] }
+dirs = "6"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# The computer's own "Open" window for choosing files to import.
+rfd = "0.15"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+winit = { version = "0.30", features = ["android-native-activity"] }
+# Android's clipboard is reached through Java.
+jni = "0.22"
+ndk-context = "0.1"
+
+[profile.release]
+opt-level = 3
+
+[package.metadata.android]
+package = "com.craftanything.pennotes"
+apk_name = "PenNotes"
+# Launcher icons, drawn by examples/make_icon.rs (cargo run --example make_icon -- --android android/res).
+resources = "android/res"
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+# Reading PDFs in Download / Documents to import them ("All files access" on Android 11+).
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MANAGE_EXTERNAL_STORAGE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_EXTERNAL_STORAGE"
+max_sdk_version = 32
+
+[package.metadata.android.application]
+label = "Pen Notes"
+icon = "@mipmap/ic_launcher"
+# Full screen: no status bar (clock, battery) over the app's own top bar.
+theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+
+# Release signing: the key and its password stay on the computer that builds, outside the
+# published files (see android/build-apk.sh).
+
+# A copy of winit 0.30.13 that also reports whether a touch is a pen (for "Write with the pen only").
+[patch.crates-io]
+winit = { path = "vendor/winit" }
