@@ -1,6 +1,6 @@
 # F-Droid build recipe for Pen Notes. How to publish (see also ANDROID.md):
-#  1. Make the GitHub repository public and tag the release commit:
-#     git tag v1.0.1 && git push --tags
+#  1. Tag the release commit (git tag v1.0.1 && git push --tags) and put that commit's full
+#     hash in `commit:` (F-Droid asks for the hash, not the tag).
 #  2. Fork https://gitlab.com/fdroid/fdroiddata, save this file there as
 #     metadata/com.craftanything.pennotes.yml and open a merge request. The F-Droid team checks
 #     it, builds the app from the tag and signs it with their own key.
@@ -10,8 +10,11 @@
 Categories:
   - Writing
 License: GPL-3.0-or-later
+AuthorName: DAvide-hue
+WebSite: https://davide-hue.github.io/pen-notes/
 SourceCode: https://github.com/DAvide-hue/pen-notes
 IssueTracker: https://github.com/DAvide-hue/pen-notes/issues
+Changelog: https://github.com/DAvide-hue/pen-notes/releases
 
 AutoName: Pen Notes
 
@@ -21,7 +24,7 @@ Repo: https://github.com/DAvide-hue/pen-notes.git
 Builds:
   - versionName: 1.0.1
     versionCode: 16842753
-    commit: v1.0.1
+    commit: 5c78aeae54649eba74b6793d7be9579e5bedf5c6
     output: target/release/apk/PenNotes.apk
     srclibs:
       - rustup@1.28.2
