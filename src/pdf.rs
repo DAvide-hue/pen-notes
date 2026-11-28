@@ -397,7 +397,8 @@ pub fn open_link(url: &str) -> bool {
         #[cfg(target_os = "macos")]
         let r = Command::new("open").arg(url).spawn();
         #[cfg(target_os = "windows")]
-        let r = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        // Not `cmd /C start`, which would cut the address at its first "&".
+        let r = Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
         #[cfg(all(unix, not(target_os = "macos")))]
         let r = Command::new("xdg-open").arg(url).spawn();
         r.is_ok()

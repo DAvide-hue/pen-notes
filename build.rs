@@ -3,7 +3,7 @@
 //!   cargo-zigbuild, or MinGW's windres; without either the program simply has no icon).
 //! - Turn on the computer's own Open window (`cfg(file_dialogs)`) on macOS and Windows. Elsewhere
 //!   the app lists the files it finds in Downloads, Documents and the desktop instead.
-//! - If app/google-client.json exists (the "TVs and Limited Input devices" OAuth client downloaded
+//! - If app/google-client.json exists (the "Desktop app" OAuth client downloaded
 //!   from Google Cloud, or {"client_id": "...", "client_secret": "..."}), build its key into the
 //!   app so every device can connect to Google Drive without typing it.
 //! - For Android, compile the small Java helper for the on-screen keyboard

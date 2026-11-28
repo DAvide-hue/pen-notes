@@ -29,6 +29,8 @@ hayro = "0.9"
 flate2 = "1"
 quick-xml = "0.41"
 base64 = "0.23"
+# Secure random numbers and SHA-256 for signing in to Google in the browser (already used by ureq).
+ring = "0.17"
 # The local time zone, for dated planner pages.
 libc = "0.2"
 

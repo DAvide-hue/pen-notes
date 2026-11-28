@@ -4,9 +4,16 @@
 //! the person's other Drive files. (Google's "sign in on another device" flow doesn't allow the
 //! hidden appDataFolder permission, `drive.appdata`.)
 //!
-//! Sign-in uses Google's "sign in on another device" flow: the app shows a short code, copies it
-//! and opens google.com/device in the browser, where the person pastes it (or types it on any other
-//! phone or computer). No browser is needed inside the app.
+//! Sign-in depends on the kind of key (OAuth client) the app has:
+//! - "Desktop app" (the one built into the app): the browser opens Google's page, the person
+//!   chooses their account and allows access, and Google sends the answer back to the app through
+//!   a one-off address on this device (http://127.0.0.1:port). Nothing to type or paste.
+//! - "TVs and Limited Input devices": Google's "sign in on another device" flow. The app shows a
+//!   short code, copies it and opens google.com/device, where the person pastes it (or types it
+//!   on any other phone or computer).
+//!
+//! The app finds out which kind it has by asking for a code first: Google refuses that to a
+//! "Desktop app" key, and the app then uses the browser.
 //!
 //! Merging: every notebook and folder has an id and the time it was last changed; for each one the
 //! newest version wins. Deletions are remembered (with their time) so they reach other devices too.
@@ -203,6 +210,8 @@ pub struct Shared {
     pub error: Option<String>,
     /// While signing in: the code to type and the page to type it on.
     pub code: Option<(String, String)>,
+    /// While signing in in the browser: Google's page where the person chooses their account.
+    pub browser: Option<String>,
     pub cancel: bool,
     new_refresh_token: Option<String>,
     lost_access: bool,
@@ -242,7 +251,9 @@ impl Sync {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("sync.json");
         let mut cfg: SyncConfig = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        if cfg.client_id.trim().is_empty() {
+        // The key built into the app, unless this device is connected with another one (a
+        // sign-in belongs to the key it was made with).
+        if cfg.refresh_token.is_none() {
             if let Some((id, secret)) = built_in_client() {
                 cfg.client_id = id;
                 cfg.client_secret = secret;
@@ -276,6 +287,11 @@ impl Sync {
 
     pub fn disconnect(&mut self) {
         self.cfg.refresh_token = None;
+        // Connecting again uses the app's own key, if it has one.
+        if let Some((id, secret)) = built_in_client() {
+            self.cfg.client_id = id;
+            self.cfg.client_secret = secret;
+        }
         self.save();
         if let Ok(mut c) = self.cache.lock() {
             *c = Cache::default();
@@ -329,13 +345,15 @@ impl Sync {
             s.cancel = false;
             s.error = None;
             s.code = None;
-            s.status = "Asking Google for a sign-in code…".into();
+            s.browser = None;
+            s.status = "Connecting to Google…".into();
         }
         std::thread::spawn(move || {
             let r = sign_in_flow(&id, &secret, &shared);
             if let Ok(mut s) = shared.lock() {
                 s.busy = false;
                 s.code = None;
+                s.browser = None;
                 match r {
                     Ok(token) => {
                         s.new_refresh_token = Some(token);
@@ -448,7 +466,8 @@ fn sign_in_flow(id: &str, secret: &str, shared: &Arc<Mutex<Shared>>) -> Result<S
     if status != 200 {
         let why = describe(&v);
         if why.to_lowercase().contains("client type") || v["error"].as_str() == Some("unauthorized_client") {
-            return Err("This sign-in key is of the wrong kind. In Google Cloud make an OAuth client ID of type \"TVs and Limited Input devices\" and use that one.".into());
+            // A "Desktop app" key: no codes for it, the browser instead.
+            return browser_sign_in(&a, id, secret, shared);
         }
         return Err(format!("Google refused the sign-in key: {why}"));
     }
@@ -491,6 +510,175 @@ fn sign_in_flow(id: &str, secret: &str, shared: &Arc<Mutex<Shared>>) -> Result<S
             "expired_token" => return Err("The code expired. Try connecting again.".into()),
             _ => return Err(format!("Google sign-in failed: {}", describe(&v))),
         }
+    }
+}
+
+/// Random letters and digits from the ones allowed in web addresses, for one-off secrets.
+fn random_text(len: usize) -> Result<String, String> {
+    use ring::rand::SecureRandom;
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut bytes = vec![0u8; len];
+    ring::rand::SystemRandom::new().fill(&mut bytes).map_err(|_| "This device couldn't make a secure sign-in.".to_owned())?;
+    Ok(bytes.iter().map(|b| CHARS[(*b % 64) as usize] as char).collect())
+}
+
+/// The PKCE "challenge" for a one-off secret: Google later checks that the app that asked is the
+/// one that finishes the sign-in.
+fn pkce_challenge(verifier: &str) -> String {
+    use base64::Engine;
+    let hash = ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash.as_ref())
+}
+
+/// A value from a web address ("a%2Fb+c" → "a/b c").
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The page the browser shows once Google has answered.
+fn answer_page(ok: bool, detail: &str) -> String {
+    let (title, text) = if ok {
+        ("\u{2714} Pen Notes is connected to Google Drive", "You can close this page and go back to Pen Notes.")
+    } else {
+        ("Pen Notes isn't connected", detail)
+    };
+    let text = text.replace('&', "&amp;").replace('<', "&lt;");
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Pen Notes</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+         font:17px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f6f7f9;color:#1c1f24;padding:16px;box-sizing:border-box}}\
+         @media (prefers-color-scheme:dark){{body{{background:#15171b;color:#e9ebef}}}}main{{max-width:460px;text-align:center}}\
+         h1{{font-size:1.4rem;color:{}}}</style></head><body><main><h1>{title}</h1><p>{text}</p></main></body></html>",
+        if ok { "#2ba855" } else { "#e5484d" }
+    )
+}
+
+fn reply(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+    use std::io::Write;
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+/// The query of the first line of a web request ("GET /?code=…&state=… HTTP/1.1"), as pairs.
+fn read_request(stream: &mut std::net::TcpStream) -> Option<HashMap<String, String>> {
+    use std::io::Read;
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 32 * 1024 {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let target = text.lines().next()?.split(' ').nth(1)?;
+    let query = target.split_once('?').map(|q| q.1).unwrap_or("");
+    Some(query.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (decode(k), decode(v))).collect())
+}
+
+/// Sign-in with a "Desktop app" key: Google's page in the browser, the answer back through
+/// http://127.0.0.1 on this device.
+fn browser_sign_in(a: &ureq::Agent, id: &str, secret: &str, shared: &Arc<Mutex<Shared>>) -> Result<String, String> {
+    let ready_err = |e: std::io::Error| format!("Pen Notes couldn't get ready for Google's answer ({e}).");
+    // Only this device can reach it.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(ready_err)?;
+    listener.set_nonblocking(true).map_err(ready_err)?;
+    let port = listener.local_addr().map_err(ready_err)?.port();
+    let redirect = format!("http://127.0.0.1:{port}");
+    let verifier = random_text(64)?;
+    let state = random_text(24)?;
+    let url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&state={state}&access_type=offline&prompt={}",
+        encode(id),
+        encode(&redirect),
+        encode(SCOPE),
+        pkce_challenge(&verifier),
+        encode("select_account consent"),
+    );
+    if let Ok(mut s) = shared.lock() {
+        s.browser = Some(url);
+        s.status = "Waiting for Google…".into();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(15 * 60);
+    loop {
+        if shared.lock().map(|s| s.cancel).unwrap_or(true) {
+            return Err("Sign-in cancelled.".into());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err("Google's page wasn't answered in time. Try connecting again.".into());
+        }
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            Err(e) => return Err(ready_err(e)),
+        };
+        let Some(q) = read_request(&mut stream) else { continue };
+        // Anything else the browser asks for (an icon, say), or an old page: not Google's answer.
+        if q.get("state") != Some(&state) || !(q.contains_key("code") || q.contains_key("error")) {
+            reply(&mut stream, "404 Not Found", "");
+            continue;
+        }
+        if let Some(e) = q.get("error") {
+            let why = if e == "access_denied" { "Access was not allowed on Google's page.".to_owned() } else { format!("Google sign-in failed: {e}") };
+            reply(&mut stream, "200 OK", &answer_page(false, &format!("{why} Go back to Pen Notes to try again.")));
+            return Err(why);
+        }
+        let code = q.get("code").cloned().unwrap_or_default();
+        if let Ok(mut s) = shared.lock() {
+            s.status = "Finishing the sign-in…".into();
+        }
+        let result = a
+            .post("https://oauth2.googleapis.com/token")
+            .send_form([
+                ("code", code.as_str()),
+                ("client_id", id),
+                ("client_secret", secret),
+                ("redirect_uri", redirect.as_str()),
+                ("grant_type", "authorization_code"),
+                ("code_verifier", verifier.as_str()),
+            ])
+            .map_err(net_err)
+            .and_then(read_json)
+            .and_then(|(status, v)| {
+                if status != 200 {
+                    return Err(format!("Google sign-in failed: {}", describe(&v)));
+                }
+                v["refresh_token"].as_str().map(|t| t.to_owned()).ok_or_else(|| "Google didn't give a lasting sign-in.".to_owned())
+            });
+        match &result {
+            Ok(_) => reply(&mut stream, "200 OK", &answer_page(true, "")),
+            Err(e) => reply(&mut stream, "200 OK", &answer_page(false, &format!("{e} Go back to Pen Notes to try again."))),
+        }
+        return result;
     }
 }
 
@@ -749,6 +937,17 @@ mod tests {
         assert_eq!(parse_key(r#"{"client_id":"not-google","client_secret":"s"}"#), None);
         assert_eq!(parse_key(r#"{"installed":{"client_id":"1.apps.googleusercontent.com"}}"#), None);
         assert_eq!(parse_key("not json"), None);
+    }
+
+    #[test]
+    fn browser_sign_in_pieces() {
+        // The example from RFC 7636 (PKCE), appendix B.
+        assert_eq!(pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        assert_eq!(decode("4%2F0Ab+c%3D%zz%"), "4/0Ab c=%zz%");
+        let r = random_text(64).unwrap();
+        assert_eq!(r.len(), 64);
+        assert!(r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        assert_ne!(r, random_text(64).unwrap());
     }
 
     #[test]

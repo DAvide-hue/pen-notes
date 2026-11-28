@@ -207,7 +207,7 @@ impl PenNotesApp {
         }
         if set_up_sync {
             self.close_guide(now);
-            self.sync_dialog = true;
+            self.open_sync();
             return;
         }
         if close {

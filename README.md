@@ -45,9 +45,13 @@ A short tour shows all this the first time the app opens ("Tour of the app" brin
 
 ## Install
 
-- **Android** (8.0 or newer): from F-Droid once it's there, or the APK from the Releases page.
-- **Mac** (macOS 11 or newer): build it as below. The app isn't notarised by Apple, so the first
-  time right-click it and choose Open.
+Downloads are on the [Releases](https://github.com/DAvide-hue/pen-notes/releases) page.
+
+- **Android** (8.0 or newer): `PenNotes.apk`, or from F-Droid once it's there.
+- **Mac** (Apple silicon: M1 or newer, macOS 11 or newer): unpack `Pen-Notes-mac.zip` and move
+  Pen Notes to Applications. The app isn't notarised by Apple, so the first time macOS refuses to
+  open it: go to System Settings › Privacy & Security and press "Open Anyway". On an Intel Mac,
+  build it as below.
 - **Linux** (64-bit PC, glibc 2.28 or newer): unpack `pen-notes-linux-x86_64.tar.gz` and run
   `./install.sh` (it adds Pen Notes to the applications menu, for your user only).
 - **Windows** (10 or 11, 64-bit): unpack `pen-notes-windows-x86_64.zip` and open `Pen Notes.exe`.

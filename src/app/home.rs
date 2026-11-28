@@ -282,7 +282,7 @@ impl PenNotesApp {
                     p.circle_stroke(r.center(), 7.5, egui::Stroke::new(1.0, color.gamma_multiply(0.4)));
                 });
                 if resp.on_hover_text("Google Drive sync").clicked() {
-                    self.sync_dialog = true;
+                    self.open_sync();
                 }
             }
             if nav_row(ui, 0, false, None, "Tour of the app", None, draw_tour_icon).0.clicked() {

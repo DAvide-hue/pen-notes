@@ -2821,7 +2821,7 @@ impl PenNotesApp {
             }
         }
         if self.sync.is_some() && ui.button("Google Drive sync…").clicked() {
-            self.sync_dialog = true;
+            self.open_sync();
             ui.close();
         }
         if ui.button("Tour of the app").clicked() {
@@ -3534,6 +3534,8 @@ impl PenNotesApp {
         }
         if taken.just_connected {
             self.last_sync_try = -1000.0;
+            // Back from the browser.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         if taken.lost_access {
             self.show_toast_for("Google Drive sync stopped: connect again from the home screen", now, 5.0);
@@ -3558,6 +3560,17 @@ impl PenNotesApp {
         }
     }
 
+    /// The sync window. When the app has a sign-in key and isn't connected, connecting starts
+    /// straight away: Google's page opens and only asks which account.
+    fn open_sync(&mut self) {
+        self.sync_dialog = true;
+        if let Some(sync) = &self.sync {
+            if !sync.connected() && sync.has_key() && !sync.busy() {
+                sync.sign_in();
+            }
+        }
+    }
+
     fn sync_window(&mut self, ctx: &egui::Context) {
         if !self.sync_dialog {
             return;
@@ -3567,9 +3580,9 @@ impl PenNotesApp {
             self.sync_dialog = false;
             return;
         };
-        let (busy, status, error, code) = match sync.shared.lock() {
-            Ok(s) => (s.busy, s.status.clone(), s.error.clone(), s.code.clone()),
-            Err(_) => (false, String::new(), None, None),
+        let (busy, status, error, code, browser) = match sync.shared.lock() {
+            Ok(s) => (s.busy, s.status.clone(), s.error.clone(), s.code.clone(), s.browser.clone()),
+            Err(_) => (false, String::new(), None, None, None),
         };
         let connected = sync.connected();
         // A new sign-in code: copy it, and open Google's page a moment later (so there's time to
@@ -3579,6 +3592,12 @@ impl PenNotesApp {
                 self.sync_code_seen = Some(c.clone());
                 ctx.copy_text(c.clone());
                 self.sync_open_at = Some((now + 1.5, url.clone()));
+            }
+        } else if let Some(url) = &browser {
+            // Signing in in the browser: open Google's page straight away.
+            if self.sync_code_seen.as_deref() != Some(url.as_str()) {
+                self.sync_code_seen = Some(url.clone());
+                self.sync_open_at = Some((now + 0.2, url.clone()));
             }
         } else {
             self.sync_open_at = None;
@@ -3647,6 +3666,15 @@ impl PenNotesApp {
                 ui.small("You can also type the code on another phone or computer, at the same address.");
                 ui.add_space(2.0);
                 ui.small(&status);
+            } else if let Some(url) = &browser {
+                ui.label("Google's page is open in your browser: choose your Google account and allow access. Pen Notes connects by itself, then you can come back here.");
+                ui.add_space(6.0);
+                if ui.button("Open Google's page again").clicked() {
+                    crate::pdf::open_link(url);
+                }
+                ui.add_space(4.0);
+                ui.small("Your notes will be kept in a \"Pen Notes\" folder in your Google Drive. The app can only see the files it makes itself.");
+                ui.small(&status);
             } else if busy {
                 ui.label(&status);
             } else if sync.has_key() {
@@ -3667,7 +3695,7 @@ impl PenNotesApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("3.");
                     link(ui, "Create an OAuth client ID", "https://console.cloud.google.com/apis/credentials/oauthclient");
-                    ui.label("of type \"TVs and Limited Input devices\", and download its JSON file.");
+                    ui.label("of type \"Desktop app\", and download its JSON file.");
                 });
                 ui.add_space(6.0);
                 match &key_file {
@@ -3712,7 +3740,7 @@ impl PenNotesApp {
                     if ui.add_enabled(!busy, egui::Button::new("Disconnect")).clicked() {
                         sync.disconnect();
                     }
-                } else if code.is_some() {
+                } else if code.is_some() || browser.is_some() {
                     if ui.button("Cancel").clicked() {
                         sync.cancel_sign_in();
                     }

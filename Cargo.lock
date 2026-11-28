@@ -2503,6 +2503,7 @@ dependencies = [
  "ndk-context",
  "quick-xml",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "tiny-skia",
