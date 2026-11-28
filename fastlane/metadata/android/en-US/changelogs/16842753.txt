@@ -1,0 +1,1 @@
+Google Drive sync is now one tap: press "Sync with Google Drive", choose your Google account in the browser and allow access. No code to paste, and any Google account works.

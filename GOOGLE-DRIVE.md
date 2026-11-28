@@ -32,10 +32,18 @@ same window does it right away.
 To stop syncing, press **Disconnect** in the same window. You can also remove Pen Notes' access at
 https://myaccount.google.com/permissions.
 
-## If you build Pen Notes yourself
+## The sign-in key
 
-The apps published by the project have their sign-in key built in. A build made from the source
-code has none, so it needs a key of its own (free, about 10 minutes):
+To talk to Google Drive, an app needs a sign-in key (an "OAuth client") from Google. Pen Notes'
+own key is in `google-client.json` and is built into every copy of the app, including the ones
+you build from the source code, so nobody has to make one. It's a key of the "Desktop app" kind,
+which Google doesn't treat as a secret: it only lets people sign in to their own Google account
+through Pen Notes.
+
+## Using a key of your own
+
+If you'd rather sign in through your own Google Cloud project, make a key (free, about 10
+minutes):
 
 1. **Turn on the Google Drive API**:
    https://console.cloud.google.com/apis/library/drive.googleapis.com
@@ -56,11 +64,12 @@ code has none, so it needs a key of its own (free, about 10 minutes):
    - Download its JSON file.
 
 Then either:
-- save the JSON as `google-client.json` in the app folder before building. The key is then built
-  into the Mac, Linux, Windows and Android apps. That file is in `.gitignore`; or
-- give the file to the app: open **Sync with Google Drive** and the app finds it in Downloads (on
-  Android in Download, once file access is allowed). On a computer you can also drop it on the
-  window, or paste the Client ID and the Client secret.
+- save the JSON as `google-client.json` in the app folder, in place of Pen Notes' own, before
+  building. The key is then built into the Mac, Linux, Windows and Android apps; or
+- delete `google-client.json` before building and give your file to the app: open **Sync with
+  Google Drive** and the app finds it in Downloads (on Android in Download, once file access is
+  allowed). On a computer you can also drop it on the window, or paste the Client ID and the
+  Client secret.
 
 A key of type **TVs and Limited Input devices** works too. With it the app shows a short code
 instead: Google's page opens at google.com/device, where you paste it, or type it on another phone

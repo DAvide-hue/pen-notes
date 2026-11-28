@@ -1,0 +1,1 @@
+La sincronizzazione con Google Drive ora è un tocco solo: premi "Sync with Google Drive", scegli il tuo account Google nel browser e consenti l'accesso. Niente codice da incollare, e va bene qualsiasi account Google.

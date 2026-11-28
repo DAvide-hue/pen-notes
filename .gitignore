@@ -7,9 +7,6 @@
 *.jks
 android/local.env
 
-# A Google sign-in key built into private builds (see GOOGLE-DRIVE.md).
-google-client.json
-
 # Private screenshots.
 /shots/
 
