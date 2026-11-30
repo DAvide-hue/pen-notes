@@ -120,7 +120,7 @@ impl PenNotesApp {
                     .fill(t.raised)
                     .stroke(egui::Stroke::new(1.0, t.line))
                     .corner_radius(14)
-                    .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 30 }) })
+                    .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 30 }) }))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(232.0);

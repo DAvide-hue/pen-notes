@@ -287,9 +287,11 @@ impl<T: 'static> EventLoop<T> {
                     warn!("TODO: forward onStop notification to application");
                 },
                 MainEvent::Destroy => {
-                    // XXX: maybe exit mainloop to drop things before being
-                    // killed by the OS?
-                    warn!("TODO: forward onDestroy notification to application");
+                    // Pen Notes: the Activity is going away (closed with Back, or restarted by
+                    // Android). Its UI thread waits until `android_main` returns, so the loop
+                    // ends here (the app saves when it ends) instead of running on unseen, which
+                    // froze the screen.
+                    self.window_target.p.exit();
                 },
                 MainEvent::InsetsChanged { .. } => {
                     // XXX: how to forward this state to applications?

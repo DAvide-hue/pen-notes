@@ -87,6 +87,12 @@ icon = "@mipmap/ic_launcher"
 # Full screen: no status bar (clock, battery) over the app's own top bar.
 theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
 
+# Turning the tablet, split screen, a keyboard, dark mode, another display size or language: the
+# app adapts by itself. Without this Android closes and restarts the screen, which the app's
+# window code (winit) can't do in the same process: the app froze or went black.
+[package.metadata.android.application.activity]
+config_changes = "mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|layoutDirection|colorMode|fontScale|fontWeightAdjustment|grammaticalGender"
+
 # Release signing: the key and its password stay on the computer that builds, outside the
 # published files (see android/build-apk.sh).
 

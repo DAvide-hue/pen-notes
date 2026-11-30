@@ -18,8 +18,22 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// `ctx.animate_bool_with_time`, but straight to the end on an e-ink screen (where every
+/// in-between frame is another slow redraw of the screen).
+pub(super) fn anim(ctx: &egui::Context, id: egui::Id, value: bool, secs: f32) -> f32 {
+    if crate::ink::eink() {
+        // Still told, so it doesn't jump when e-ink mode is turned off.
+        ctx.animate_bool_with_time(id, value, 0.0);
+        return if value { 1.0 } else { 0.0 };
+    }
+    ctx.animate_bool_with_time(id, value, secs)
+}
+
 impl PenNotesApp {
     pub(super) fn pop(&mut self, page: usize, rect: Rect, now: f64) {
+        if self.lib.eink {
+            return;
+        }
         self.pops.retain(|p| now - p.at < POP_SECS);
         self.pops.push(Pop { page, rect, at: now });
     }
@@ -66,7 +80,7 @@ impl PenNotesApp {
             && self.renaming.is_none()
             && self.renaming_folder.is_none()
             && !self.sync_dialog;
-        if !on_page {
+        if !on_page && !self.lib.eink {
             self.ripples.retain(|(_, t)| now - t < RIPPLE_SECS);
             self.ripples.push((pos, now));
         }
@@ -104,6 +118,12 @@ impl PenNotesApp {
         if age >= SCREEN_FADE_SECS {
             return;
         }
+        if self.lib.eink {
+            // No fade: one clean refresh of the new screen instead.
+            self.screen_changed = f64::MIN;
+            self.eink_refresh(now);
+            return;
+        }
         let a = 1.0 - ease_out((age / SCREEN_FADE_SECS) as f32);
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("screen-fade")));
         painter.rect_filled(ctx.content_rect(), 0.0, desk_color(self.lib.dark_mode).gamma_multiply(a));
@@ -117,9 +137,9 @@ pub(super) fn icon_button_ex(ui: &mut Ui, selected: bool, own_bg: bool, tip: &st
     let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
     let t = Theme::of(ui.visuals().dark_mode);
     let ctx = ui.ctx().clone();
-    let sel = ctx.animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
-    let hov = ctx.animate_bool_with_time(resp.id.with("hov"), resp.hovered() && !selected, 0.12);
-    let down = ctx.animate_bool_with_time(resp.id.with("down"), resp.is_pointer_button_down_on(), 0.08);
+    let sel = anim(&ctx, resp.id.with("sel"), selected, 0.18);
+    let hov = anim(&ctx, resp.id.with("hov"), resp.hovered() && !selected, 0.12);
+    let down = anim(&ctx, resp.id.with("down"), resp.is_pointer_button_down_on(), 0.08);
     if hov > 0.0 {
         ui.painter().rect_filled(r, 10.0, t.hover.gamma_multiply(hov));
     }
@@ -144,9 +164,9 @@ pub(super) fn thickness_row(ui: &mut Ui, step: &mut usize, fg: Color32, dark: bo
         let (r, resp) = ui.allocate_exact_size(vec2(24.0, 32.0), Sense::click());
         let selected = *step == i;
         let ctx = ui.ctx().clone();
-        let sel = ctx.animate_bool_with_time(resp.id.with("sel"), selected, 0.16);
-        let hov = ctx.animate_bool_with_time(resp.id.with("hov"), resp.hovered() && !selected, 0.12);
-        let down = ctx.animate_bool_with_time(resp.id.with("down"), resp.is_pointer_button_down_on(), 0.08);
+        let sel = anim(&ctx, resp.id.with("sel"), selected, 0.16);
+        let hov = anim(&ctx, resp.id.with("hov"), resp.hovered() && !selected, 0.12);
+        let down = anim(&ctx, resp.id.with("down"), resp.is_pointer_button_down_on(), 0.08);
         if hov > 0.0 {
             ui.painter().circle_filled(r.center(), 11.5, t.hover.gamma_multiply(hov));
         }
@@ -164,6 +184,10 @@ pub(super) fn thickness_row(ui: &mut Ui, step: &mut usize, fg: Color32, dark: bo
 /// A number that glides to `target` over `secs`, fast at first and settling softly.
 pub(super) fn ease_value(ctx: &egui::Context, id: egui::Id, target: f32, secs: f64) -> f32 {
     let now = ctx.input(|i| i.time);
+    if crate::ink::eink() {
+        ctx.data_mut(|d| d.insert_temp(id, (target, target, now)));
+        return target;
+    }
     // (from, to, start)
     let state: Option<(f32, f32, f64)> = ctx.data(|d| d.get_temp(id));
     let Some((from, to, start)) = state else {

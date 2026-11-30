@@ -7,6 +7,13 @@ One finger writes with the current tool, two fingers scroll between pages and pi
 an active pen, "Pen only" (••• menu) lets only the pen write: fingers scroll and zoom, and a
 hand resting on the screen does nothing.
 
+On an e-ink tablet the app turns on "E-ink screen" (••• menu) by itself: no animations or
+shadows, crisp ink, and the screen is drawn again only when something changes, with one clean
+refresh when you turn the page or change screen ("Refresh the screen" in the same menu does it by
+hand). The pen keeps up best with the tablet's own fast mode: on a Boox, choose Fast or Ultrafast
+for Pen Notes in the E-Ink Center. To see what the app found, run
+`adb logcat -s PenNotes`.
+
 ## Building
 
     sh android/build-apk.sh        # makes dist/PenNotes.apk
@@ -15,10 +22,14 @@ Needs the Android SDK (`ANDROID_HOME`) with a platform and build-tools, NDK 27 (
 found by itself under `$ANDROID_HOME/ndk`), a Java JDK (`JAVA_HOME`), Rust with
 `rustup target add aarch64-linux-android`, and `cargo install cargo-apk --version 0.10.0 --locked`.
 
-The app is Rust, plus one small Java file: `android/java/…/TextInput.java` lets Android's on-screen
-keyboard type into text boxes (accented letters, suggestions, swipe typing, dictation). `build.rs`
-compiles it with `javac` and the SDK's `d8` into the app's library. If they're missing the app
-still builds, with a warning, and the on-screen keyboard only types plain letters.
+The app is Rust, plus two small Java files: `android/java/…/TextInput.java` lets Android's
+on-screen keyboard type into text boxes (accented letters, suggestions, swipe typing, dictation),
+and `Eink.java` tells whether the screen is e-ink and asks it for a clean refresh, with the same
+calls open-source readers such as KOReader make, looked up by name (a tablet without them just
+skips the refresh; no closed SDK is used). `build.rs` compiles them with `javac` and the SDK's
+`d8` into the app's library. If they're missing the app still builds, with a warning: the
+on-screen keyboard only types plain letters and e-ink screens aren't recognised by themselves (the
+option in the ••• menu still works).
 
 ## The signing key
 

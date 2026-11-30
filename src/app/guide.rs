@@ -110,7 +110,7 @@ impl PenNotesApp {
                     .fill(t.raised)
                     .stroke(egui::Stroke::new(1.0, t.line))
                     .corner_radius(18)
-                    .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 40, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 50 }) }),
+                    .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 10], blur: 40, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 50 }) })),
             )
             .show(ctx, |ui| {
                 ui.set_width(width);
@@ -131,7 +131,7 @@ impl PenNotesApp {
                     y += step;
                 }
                 ui.painter().hline(pr.x_range(), pr.bottom(), egui::Stroke::new(1.0, t.line));
-                let fade_in = ease(phase(shown_for, 0.0, 0.22));
+                let fade_in = if crate::ink::eink() { 1.0 } else { ease(phase(shown_for, 0.0, 0.22)) };
                 let slide = (1.0 - fade_in) * 22.0 * dir;
                 let picture = ui.painter_at(pr.shrink(2.0));
                 (card.picture)(&picture, pr.translate(vec2(slide, 0.0)), shown_for, dark);
@@ -219,7 +219,12 @@ impl PenNotesApp {
             g.page = p;
             g.since = now;
         }
-        ctx.request_repaint();
+        if self.lib.eink {
+            // Each frame is a slow redraw of an e-ink screen: the drawings move on twice a second.
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        } else {
+            ctx.request_repaint();
+        }
     }
 }
 

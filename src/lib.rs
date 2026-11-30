@@ -21,6 +21,8 @@ pub mod tidy;
 pub mod android_files;
 #[cfg(target_os = "android")]
 pub mod android_keyboard;
+#[cfg(target_os = "android")]
+pub mod android_eink;
 pub mod keyboard;
 pub mod sync;
 
@@ -43,10 +45,16 @@ fn window_icon() -> egui::IconData {
 /// Start the desktop app. `screenshot`: draw ~120 frames, save the window as PNG and quit.
 #[cfg(not(target_os = "android"))]
 pub fn run_desktop(screenshot: Option<PathBuf>) -> eframe::Result {
+    // Screenshot test: another window size, e.g. PEN_NOTES_SIZE=800x1180 (a tablet held upright).
+    let size = screenshot
+        .as_ref()
+        .and_then(|_| std::env::var("PEN_NOTES_SIZE").ok())
+        .and_then(|s| s.split_once('x').and_then(|(w, h)| Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])))
+        .unwrap_or([1280.0, 840.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Pen Notes")
-            .with_inner_size([1280.0, 840.0])
+            .with_inner_size(size)
             .with_min_inner_size([640.0, 480.0])
             .with_drag_and_drop(true)
             .with_icon(window_icon())
@@ -83,6 +91,9 @@ fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
     }
     let options = eframe::NativeOptions { android_app: Some(android_app), ..Default::default() };
     let _ = eframe::run_native("Pen Notes", options, Box::new(|cc| Ok(Box::new(app::PenNotesApp::new(cc, None)))));
+    // The Activity was closed (the notes are saved by now). The window code can't start again in
+    // this process, so end it: opening the app again starts it afresh.
+    std::process::exit(0);
 }
 
 #[allow(dead_code)]

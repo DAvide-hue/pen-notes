@@ -7,8 +7,13 @@
 //! How the page is read:
 //! - the usual height of the writing (`h`) is the median height of the strokes;
 //! - tall or big strokes, pictures and charts make up drawings ("blocks"), with what is inside;
+//! - a fraction written one over the other (writing just above and just below a flat stroke, over
+//!   it) is kept whole, and sits on its line at the height of its bar;
 //! - the other strokes are linked into lines: next to each other and at the same height. Dots,
-//!   accents and underlines go with the line they belong to;
+//!   accents and underlines go with the line they belong to, and so does a little writing tucked
+//!   just above or below a line: exponents, indices, the limits of a sum;
+//! - where a line sits and how it slants is read from the writing on its level, not from its
+//!   fractions, exponents and indices;
 //! - lines at the same height (a title and a date at the other end) make one row;
 //! - a drawing and the rows beside it move together, as they are.
 
@@ -37,6 +42,15 @@ struct Row {
     lines: Vec<usize>,
     rect: Rect,
     base: f32,
+}
+
+/// A fraction written one over the other: its bar, the writing above and below it, and theirs.
+struct Stack {
+    /// The widest bar.
+    bar: usize,
+    strokes: Vec<usize>,
+    /// Where it stands in a line: across the whole fraction, as tall as writing about the bar.
+    link: Rect,
 }
 
 struct Block {
@@ -121,13 +135,39 @@ pub fn tidy(page: &Page, pattern: Pattern) -> Option<Page> {
         }
     }
 
-    // Lines of writing: strokes next to each other at the same height.
-    let words: Vec<usize> = ink.iter().copied().filter(|&i| !placed[i] && class[i] == Some(Class::Writing)).collect();
+    // Fractions written one over the other.
+    let rects: Vec<Rect> = pts.iter().map(|p| bounds(p)).collect();
+    let mut free = vec![false; n];
+    for &i in &ink {
+        free[i] = !placed[i];
+    }
+    let stacks = fractions(&rects, &class, &free, h);
+    // Strokes off their line's level (fractions, exponents, indices): they go with the line but
+    // don't say where it sits or how it slants.
+    let mut off = vec![false; n];
+    let mut stack_of: Vec<Option<usize>> = vec![None; n];
+    for (k, st) in stacks.iter().enumerate() {
+        for &i in &st.strokes {
+            stack_of[i] = Some(k);
+            off[i] = true;
+            placed[i] = true;
+        }
+    }
+
+    // Lines of writing: strokes (and fractions) next to each other at the same height.
+    let words: Vec<usize> =
+        ink.iter().copied().filter(|&i| !placed[i] && class[i] == Some(Class::Writing)).chain(stacks.iter().map(|st| st.bar)).collect();
+    // Where each stands: a fraction about its bar, a flat stroke (a minus sign) as if a little taller.
+    let link = |i: usize| match stack_of[i] {
+        Some(k) => stacks[k].link,
+        None if rects[i].height() < 0.3 * h => Rect::from_center_size(rects[i].center(), vec2(rects[i].width(), 0.3 * h)),
+        None => rects[i],
+    };
     let mut uf = Groups::new(n);
     for a in 0..words.len() {
-        let ra = bounds(&pts[words[a]]);
+        let ra = link(words[a]);
         for &b in &words[a + 1..] {
-            let rb = bounds(&pts[b]);
+            let rb = link(b);
             let overlap = ra.bottom().min(rb.bottom()) - ra.top().max(rb.top());
             let gap = ra.left().max(rb.left()) - ra.right().min(rb.right());
             if overlap > 0.0 && (ra.center().y - rb.center().y).abs() < 0.6 * h && gap < 2.5 * h {
@@ -138,13 +178,67 @@ pub fn tidy(page: &Page, pattern: Pattern) -> Option<Page> {
     let mut lines: Vec<Line> = uf
         .groups(&words)
         .into_iter()
-        .map(|strokes| {
-            let rect = strokes.iter().fold(Rect::NOTHING, |r, &i| r.union(bounds(&pts[i])));
+        .map(|items| {
+            let strokes: Vec<usize> = items.iter().flat_map(|&i| stack_of[i].map_or_else(|| vec![i], |k| stacks[k].strokes.clone())).collect();
+            let rect = strokes.iter().fold(Rect::NOTHING, |r, &i| r.union(rects[i]));
             Line { strokes, rect }
         })
         .collect();
     for &i in &words {
         placed[i] = true;
+    }
+    // Exponents, indices, the limits of a sum, a word put in above a line: a little writing tucked
+    // just above or below a line goes with it. Writing smaller than the rest (an exponent, a
+    // limit) may keep a little more room.
+    let small = |r: Rect| r.height() <= 1.1 * h && r.width() <= 3.5 * h;
+    let room = |r: Rect| if r.height() <= 0.8 * h { 0.6 * h } else { 0.35 * h };
+    let gap = |a: Rect, b: Rect| (a.top() - b.bottom()).max(b.top() - a.bottom());
+    let into: Vec<Option<usize>> = (0..lines.len())
+        .map(|a| {
+            let ra = lines[a].rect;
+            if !small(ra) {
+                return None;
+            }
+            (0..lines.len())
+                .filter(|&b| {
+                    let rb = lines[b].rect;
+                    b != a
+                        && rb.area() > ra.area()
+                        && gap(ra, rb) <= room(ra)
+                        && (ra.center().y - rb.center().y).abs() >= 0.6 * h
+                        && ra.left() < rb.right() + 0.8 * h
+                        && ra.right() > rb.left() - 0.8 * h
+                })
+                .min_by(|&x, &y| gap(ra, lines[x].rect).total_cmp(&gap(ra, lines[y].rect)))
+        })
+        .collect();
+    if into.iter().any(Option::is_some) {
+        // Into the line it is tucked against, or the one that goes into (always a bigger one).
+        let last = |mut a: usize| {
+            while let Some(b) = into[a] {
+                a = b;
+            }
+            a
+        };
+        let mut new_at = vec![usize::MAX; lines.len()];
+        let mut kept: Vec<Line> = Vec::new();
+        for (a, line) in lines.iter().enumerate() {
+            if into[a].is_none() {
+                new_at[a] = kept.len();
+                kept.push(Line { strokes: line.strokes.clone(), rect: line.rect });
+            }
+        }
+        for (a, line) in lines.iter().enumerate() {
+            if into[a].is_some() {
+                let to = &mut kept[new_at[last(a)]];
+                to.strokes.extend(&line.strokes);
+                to.rect = to.rect.union(line.rect);
+                for &i in &line.strokes {
+                    off[i] = true;
+                }
+            }
+        }
+        lines = kept;
     }
     // Dots and accents, then underlines, go with their line.
     for &i in &ink {
@@ -197,10 +291,15 @@ pub fn tidy(page: &Page, pattern: Pattern) -> Option<Page> {
         }
     }
 
-    // Crooked lines are turned level, about their left end.
+    // Crooked lines are turned level, about their left end. The slant is read from the writing on
+    // the line's level: an exponent at the end of a level line doesn't make it look crooked.
     let mut turned = vec![false; n];
     for line in &mut lines {
-        let main: Vec<Pos2> = line.strokes.iter().filter(|&&i| class[i] == Some(Class::Writing)).flat_map(|&i| pts[i].iter().copied()).collect();
+        let level: Vec<usize> = line.strokes.iter().copied().filter(|&i| class[i] == Some(Class::Writing) && !off[i]).collect();
+        for (&i, o) in level.iter().zip(off_level(&level.iter().map(|&i| rects[i]).collect::<Vec<_>>(), h)) {
+            off[i] |= o;
+        }
+        let main: Vec<Pos2> = level.iter().filter(|&&i| !off[i]).flat_map(|&i| pts[i].iter().copied()).collect();
         if line.rect.width() < 4.0 * h || main.len() < 8 {
             continue;
         }
@@ -244,17 +343,26 @@ pub fn tidy(page: &Page, pattern: Pattern) -> Option<Page> {
         .into_iter()
         .map(|ls| {
             let rect = ls.iter().fold(Rect::NOTHING, |r, &l| r.union(lines[l].rect));
-            // Where the writing sits: near the bottom of most strokes (a few go below the line).
-            let mut bottoms: Vec<f32> = ls
-                .iter()
-                .flat_map(|&l| lines[l].strokes.iter().copied())
-                .filter(|&i| class[i] == Some(Class::Writing))
+            // Where the writing sits: near the bottom of most strokes on the line's level (a few
+            // go below the line; minus signs and the like float above it).
+            let strokes = || ls.iter().flat_map(|&l| lines[l].strokes.iter().copied());
+            let mut bottoms: Vec<f32> = strokes()
+                .filter(|&i| {
+                    let r = bounds(&pts[i]);
+                    class[i] == Some(Class::Writing) && !off[i] && !(r.height() < 0.45 * h && r.height() < 0.3 * r.width())
+                })
                 .map(|i| {
                     let mut ys: Vec<f32> = pts[i].iter().map(|p| p.y).collect();
                     ys.sort_by(f32::total_cmp);
                     ys[((ys.len() - 1) as f32 * 0.9).round() as usize]
                 })
                 .collect();
+            if bottoms.is_empty() {
+                // Only fractions: writing beside them would sit half a line below the bar.
+                let mut bars: Vec<usize> = strokes().filter_map(|i| stack_of[i].map(|k| stacks[k].bar)).collect();
+                bars.dedup();
+                bottoms = bars.iter().map(|&b| bounds(&pts[b]).center().y + 0.5 * h).collect();
+            }
             let base = if bottoms.is_empty() { rect.bottom() } else { median(&mut bottoms) };
             Row { lines: ls, rect, base }
         })
@@ -327,6 +435,9 @@ pub fn tidy(page: &Page, pattern: Pattern) -> Option<Page> {
     let mut last_rule: Option<i32> = None;
     for (u, (unit, rect, base)) in units.iter().enumerate() {
         let keep_gap = prev.map_or(0.0, |(ob, nb, _)| nb - ob);
+        // Room kept above it: never less than it had, up to a little (a sum's lower limit doesn't
+        // end up touching the line under it).
+        let clear = prev.map_or(0.1 * h, |(ob, _, _)| (rect.top() - ob).clamp(0.1 * h, 0.4 * h));
         let d = match (unit, *base) {
             (Unit::Row(_), Some(base)) if pattern == Pattern::Lines && base > FIRST_RULE - LINE_SPACING * 0.5 => {
                 let mut k = ((base - FIRST_RULE) / LINE_SPACING).round() as i32;
@@ -334,7 +445,7 @@ pub fn tidy(page: &Page, pattern: Pattern) -> Option<Page> {
                     k = k.max(l + 1);
                 }
                 let mut d = FIRST_RULE + k as f32 * LINE_SPACING - base;
-                while prev.is_some_and(|(_, nb, _)| rect.top() + d < nb + 0.1 * h) && k < 60 {
+                while prev.is_some_and(|(_, nb, _)| rect.top() + d < nb + clear) && k < 60 {
                     k += 1;
                     d = FIRST_RULE + k as f32 * LINE_SPACING - base;
                 }
@@ -351,8 +462,8 @@ pub fn tidy(page: &Page, pattern: Pattern) -> Option<Page> {
                     d = on_grid(base + d) - base;
                 }
                 if let Some((_, nb, _)) = prev {
-                    while rect.top() + d < nb + 0.1 * h {
-                        d += if grid { GRID_SPACING } else { nb + 0.1 * h - rect.top() - d };
+                    while rect.top() + d < nb + clear {
+                        d += if grid { GRID_SPACING } else { nb + clear - rect.top() - d };
                     }
                 }
                 d
@@ -414,6 +525,123 @@ pub fn tidy(page: &Page, pattern: Pattern) -> Option<Page> {
         most = most.max(d.length());
     }
     (most >= 0.75).then_some(out)
+}
+
+/// Fractions written one over the other: a flat stroke with writing just above and just below it,
+/// over it, that stands on its own there (unlike words on the lines above and below a minus sign:
+/// those go on past it). With them go what else lies over the bar close by: exponents, accents,
+/// the parts of fractions inside them.
+fn fractions(r: &[Rect], class: &[Option<Class>], free: &[bool], h: f32) -> Vec<Stack> {
+    let n = r.len();
+    let is = |i: usize, c: Class| free[i] && class[i] == Some(c);
+    let flat = |i: usize| (is(i, Class::Writing) || is(i, Class::Rule)) && r[i].height() < 0.45 * h && r[i].height() < 0.3 * r[i].width() && r[i].width() > 0.7 * h;
+    let loose = |i: usize| free[i] && class[i] != Some(Class::Drawing);
+    let mut uf = Groups::new(n);
+    let mut taken = vec![false; n];
+    let mut bars = Vec::new();
+    for b in (0..n).filter(|&i| flat(i)) {
+        let rb = r[b];
+        let level = rb.center().y;
+        let (lo, hi) = (rb.left() - 0.3 * h, rb.right() + 0.3 * h);
+        let over = |j: usize| j != b && r[j].left() >= lo && r[j].right() <= hi;
+        let above: Vec<usize> = (0..n).filter(|&j| loose(j) && over(j) && r[j].bottom() <= level && r[j].bottom() > rb.top() - 0.9 * h).collect();
+        let below: Vec<usize> = (0..n).filter(|&j| loose(j) && over(j) && r[j].top() >= level && r[j].top() < rb.bottom() + 0.9 * h).collect();
+        let writing = |part: &[usize]| part.iter().any(|&j| is(j, Class::Writing) && !flat(j));
+        if !writing(&above) || !writing(&below) {
+            continue;
+        }
+        // Nothing beside the numerator (or denominator) at its height that keeps clear of the bar's
+        // height, as the rest of a word would.
+        let alone = |part: &[usize], up: bool| {
+            let pr = part.iter().fold(Rect::NOTHING, |a, &j| a.union(r[j]));
+            !(0..n).any(|k| {
+                let rk = r[k];
+                is(k, Class::Writing)
+                    && k != b
+                    && !over(k)
+                    && if up { rk.bottom() < level - 0.15 * h } else { rk.top() > level + 0.15 * h }
+                    && rk.bottom().min(pr.bottom()) - rk.top().max(pr.top()) > 0.5 * rk.height().min(pr.height())
+                    && rk.right() > pr.left() - 0.5 * h
+                    && rk.left() < pr.right() + 0.5 * h
+            })
+        };
+        if !alone(&above, true) || !alone(&below, false) {
+            continue;
+        }
+        bars.push(b);
+        taken[b] = true;
+        for &j in above.iter().chain(&below) {
+            uf.join(b, j);
+            taken[j] = true;
+        }
+    }
+    if bars.is_empty() {
+        return Vec::new();
+    }
+    let widest = |g: &[usize]| *g.iter().filter(|i| bars.contains(i)).max_by(|&&a, &&b| r[a].width().total_cmp(&r[b].width())).expect("a bar");
+    for _ in 0..2 {
+        let members: Vec<usize> = (0..n).filter(|&i| taken[i]).collect();
+        for g in uf.groups(&members) {
+            let bar = widest(&g);
+            let rect = g.iter().fold(Rect::NOTHING, |a, &j| a.union(r[j]));
+            let (lo, hi, level) = (r[bar].left() - 0.3 * h, r[bar].right() + 0.3 * h, r[bar].center().y);
+            for j in 0..n {
+                let rj = r[j];
+                let at_bar = rj.top() < level + 0.25 * h && rj.bottom() > level - 0.25 * h;
+                if !taken[j] && loose(j) && !at_bar && rj.left() >= lo && rj.right() <= hi && rj.height() < 1.5 * h && rj.bottom() > rect.top() - 0.6 * h && rj.top() < rect.bottom() + 0.6 * h {
+                    uf.join(bar, j);
+                    taken[j] = true;
+                }
+            }
+        }
+    }
+    let members: Vec<usize> = (0..n).filter(|&i| taken[i]).collect();
+    uf.groups(&members)
+        .into_iter()
+        .map(|strokes| {
+            let bar = widest(&strokes);
+            let rect = strokes.iter().fold(Rect::NOTHING, |a, &j| a.union(r[j]));
+            let level = r[bar].center().y;
+            Stack { bar, link: Rect::from_min_max(pos2(rect.left(), level - 0.5 * h), pos2(rect.right(), level + 0.5 * h)), strokes }
+        })
+        .collect()
+}
+
+/// Which strokes of a line are off its level: small ones well above or below the line through the
+/// others (exponents, indices). That line is found through two strokes that most of the writing
+/// lies along, then fitted to all of that writing.
+fn off_level(r: &[Rect], h: f32) -> Vec<bool> {
+    let n = r.len();
+    if n < 3 {
+        return vec![false; n];
+    }
+    let c: Vec<Pos2> = r.iter().map(|r| r.center()).collect();
+    let w: Vec<f32> = r.iter().map(|r| r.width().max(1.0)).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| c[a].x.total_cmp(&c[b].x));
+    let near = |slope: f32, at: Pos2, i: usize| (c[i].y - at.y - slope * (c[i].x - at.x)).abs() <= 0.3 * h;
+    let mut best: Option<(f32, Pos2, f32)> = None;
+    for (k, &a) in order.iter().enumerate() {
+        for &b in order.iter().skip(k + 1).take(24) {
+            let d = c[b] - c[a];
+            if d.x < h || (d.y / d.x).abs() > 0.2 {
+                continue;
+            }
+            let slope = d.y / d.x;
+            let weight: f32 = (0..n).filter(|&i| near(slope, c[a], i)).map(|i| w[i]).sum();
+            if best.is_none_or(|(_, _, bw)| weight > bw) {
+                best = Some((slope, c[a], weight));
+            }
+        }
+    }
+    let Some((slope, at, _)) = best else { return vec![false; n] };
+    // Fitted to the strokes along it.
+    let along: Vec<usize> = (0..n).filter(|&i| near(slope, at, i)).collect();
+    let sw: f32 = along.iter().map(|&i| w[i]).sum();
+    let (mx, my) = (along.iter().map(|&i| w[i] * c[i].x).sum::<f32>() / sw, along.iter().map(|&i| w[i] * c[i].y).sum::<f32>() / sw);
+    let (sxx, sxy) = along.iter().fold((0.0, 0.0), |(a, b), &i| (a + w[i] * (c[i].x - mx) * (c[i].x - mx), b + w[i] * (c[i].x - mx) * (c[i].y - my)));
+    let slope = if sxx > 1e-3 { (sxy / sxx).clamp(-0.2, 0.2) } else { slope };
+    (0..n).map(|i| r[i].height() < 0.8 * h && (c[i].y - my - slope * (c[i].x - mx)).abs() > 0.3 * h).collect()
 }
 
 fn bounds(v: &[Pos2]) -> Rect {
@@ -619,5 +847,105 @@ mod tests {
                 assert!(bottom(s) <= PAGE_H);
             }
         }
+    }
+
+    /// A flat stroke (a fraction bar, a minus sign) from `x0` to `x1` at `y`.
+    fn bar(x0: f32, x1: f32, y: f32) -> Stroke {
+        ink(&(0..=12).map(|i| pos2(x0 + (x1 - x0) * i as f32 / 12.0, y)).collect::<Vec<_>>())
+    }
+
+    /// A small loop (an exponent, an index) around `c`, 5 pt wide and 6 pt tall.
+    fn script(c: Pos2) -> Stroke {
+        ink(&(0..=24).map(|i| {
+            let t = i as f32 / 24.0 * std::f32::consts::TAU;
+            pos2(c.x + 2.5 * t.cos(), c.y + 3.0 * t.sin())
+        }).collect::<Vec<_>>())
+    }
+
+    /// The same shape, wherever it went: every stroke in `strokes` moved by the same amount.
+    fn moved_as_one(before: &Page, after: &Page, strokes: std::ops::Range<usize>) {
+        let first = &before.strokes[strokes.start].points[0];
+        let d = vec2(after.strokes[strokes.start].points[0].x - first.x, after.strokes[strokes.start].points[0].y - first.y);
+        for i in strokes {
+            for (a, b) in after.strokes[i].points.iter().zip(&before.strokes[i].points) {
+                assert!((a.x - b.x - d.x).abs() < 1e-3 && (a.y - b.y - d.y).abs() < 1e-3, "stroke {i} moved apart");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fraction_stays_whole_and_sits_on_its_line() {
+        // A line, then  x = ab/cd + y  with the fraction written one over the other, then a line.
+        let mut strokes = line(60.0, 75.0, &[3, 4]);
+        let f0 = strokes.len();
+        strokes.extend(line(60.0, 120.0, &[1])); // x
+        strokes.push(bar(75.0, 83.0, 113.0)); // =
+        strokes.push(bar(75.0, 83.0, 117.0));
+        strokes.extend(line(90.0, 112.0, &[2])); // over
+        strokes.push(bar(88.0, 112.0, 115.0)); // the bar
+        strokes.extend(line(90.0, 128.0, &[2])); // under
+        strokes.push(bar(117.0, 125.0, 115.0)); // +
+        strokes.push(ink(&(0..=8).map(|i| pos2(121.0, 111.0 + i as f32)).collect::<Vec<_>>()));
+        strokes.extend(line(128.0, 120.0, &[1])); // y
+        let f1 = strokes.len();
+        strokes.extend(line(60.0, 160.0, &[4, 3]));
+        let p = page(strokes);
+        let out = tidy(&p, Pattern::Lines).expect("tidied");
+        moved_as_one(&p, &out, f0..f1);
+        // On a rule: the writing beside the fraction sits on it.
+        let rule = FIRST_RULE + LINE_SPACING;
+        assert!((bottom(&out.strokes[f0]) - rule).abs() < 1.0, "{} vs {rule}", bottom(&out.strokes[f0]));
+    }
+
+    #[test]
+    fn exponents_and_indices_stay_with_their_line() {
+        // Unevenly spaced lines; in two of them an exponent and indices that don't reach the
+        // height of the writing beside them.
+        let mut strokes = line(60.0, 200.0, &[3, 2]);
+        let a0 = strokes.len();
+        strokes.extend(line(60.0, 224.0, &[1, 1, 2])); // E = mc
+        strokes.push(script(pos2(124.0, 211.0))); // ²
+        let b0 = strokes.len();
+        strokes.extend(line(60.0, 252.0, &[1, 1, 1])); // a + a
+        strokes.push(script(pos2(71.0, 253.5))); // ₁
+        strokes.push(script(pos2(111.0, 253.5))); // ₂
+        let b1 = strokes.len();
+        strokes.extend(line(60.0, 274.0, &[4, 2]));
+        let p = page(strokes);
+        let out = tidy(&p, Pattern::Blank).expect("tidied");
+        moved_as_one(&p, &out, a0..b0);
+        moved_as_one(&p, &out, b0..b1);
+    }
+
+    #[test]
+    fn the_limits_of_a_sum_stay_with_it() {
+        let mut strokes = line(60.0, 120.0, &[3, 4]);
+        let s0 = strokes.len();
+        // A tall sign with something above it and something below it, then the rest of the line.
+        strokes.push(ink(&(0..=24).map(|i| {
+            let t = i as f32 / 24.0 * std::f32::consts::TAU;
+            pos2(66.0 + 6.0 * t.cos(), 152.5 + 7.5 * t.sin())
+        }).collect::<Vec<_>>()));
+        strokes.push(script(pos2(66.0, 138.0)));
+        for x in [60.0, 66.0, 72.0] {
+            strokes.push(script(pos2(x, 167.0)));
+        }
+        strokes.extend(line(76.0, 160.0, &[2]));
+        let s1 = strokes.len();
+        strokes.extend(line(60.0, 215.0, &[3, 3]));
+        let p = page(strokes);
+        let out = tidy(&p, Pattern::Lines).expect("tidied");
+        moved_as_one(&p, &out, s0..s1);
+        let rule = FIRST_RULE + 3.0 * LINE_SPACING;
+        assert!((bottom(&out.strokes[s1 - 1]) - rule).abs() < 1.0, "{} vs {rule}", bottom(&out.strokes[s1 - 1]));
+    }
+
+    #[test]
+    fn an_exponent_does_not_make_a_level_line_look_crooked() {
+        // E = mc², level, the exponent touching the height of the c.
+        let mut strokes = line(60.0, 300.0, &[1, 1, 2]);
+        strokes.push(script(pos2(124.5, 291.0)));
+        strokes.extend(line(60.0, 340.0, &[3, 4]));
+        assert!(tidy(&page(strokes), Pattern::Blank).is_none());
     }
 }

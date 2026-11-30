@@ -159,6 +159,9 @@ pub struct Page {
     /// notebook's lines or grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<crate::templates::Template>,
+    /// Marked with a bookmark ribbon, to find it again (and to show only the marked pages).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flagged: bool,
 }
 
 impl Page {
@@ -278,6 +281,13 @@ pub struct Library {
     /// The welcome tour has been shown (or skipped) on this device.
     #[serde(default)]
     pub guide_done: bool,
+    /// E-ink screen: no animations, crisp ink, the screen redrawn only when something changes
+    /// (this device only).
+    #[serde(default)]
+    pub eink: bool,
+    /// The app already looked whether this device has an e-ink screen (or the person chose).
+    #[serde(default)]
+    pub eink_auto_done: bool,
 }
 
 fn yes() -> bool {
@@ -344,6 +354,8 @@ impl Library {
             scribble_erase: true,
             tidy_on_turn: false,
             guide_done: false,
+            eink: false,
+            eink_auto_done: false,
         }
     }
 

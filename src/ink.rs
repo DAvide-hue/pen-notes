@@ -113,6 +113,18 @@ pub fn brush_factor(dir: Vec2) -> f32 {
     0.25 + 0.95 * cross
 }
 
+/// E-ink screen mode (set by the app): ink without soft edges, which on a screen of black and
+/// white dots only blur into grey specks, and fewer triangles to draw.
+static EINK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_eink(on: bool) {
+    EINK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn eink() -> bool {
+    EINK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn paint_stroke(painter: &Painter, s: &Stroke, xf: &Xf, dark: bool) {
     paint_stroke_kept(painter, s, xf, dark, true);
 }
@@ -122,28 +134,44 @@ pub fn paint_live_stroke(painter: &Painter, s: &Stroke, xf: &Xf, dark: bool) {
     paint_stroke_kept(painter, s, xf, dark, false);
 }
 
+/// The highlighter and faded colours: painted by `see_through`, so places the line runs over
+/// twice don't darken. All other ink is solid (see `solid_stroke_shapes`).
+pub fn is_see_through(s: &Stroke) -> bool {
+    s.brush == Brush::Highlighter || s.color[3] < 255
+}
+
 fn paint_stroke_kept(painter: &Painter, s: &Stroke, xf: &Xf, dark: bool, keep: bool) {
     if s.points.is_empty() {
         return;
     }
-    let color = display_color(s.color, dark);
-    // The highlighter and faded colours: painted so places the line runs over twice don't darken.
-    if s.brush == Brush::Highlighter || color.a() < 255 {
-        crate::see_through::paint_stroke(painter, s, xf, color, keep);
+    if is_see_through(s) {
+        crate::see_through::paint_stroke(painter, s, xf, display_color(s.color, dark), keep);
         return;
     }
+    let mut shapes = Vec::new();
+    solid_stroke_shapes(s, xf, dark, &mut shapes);
+    painter.extend(shapes);
+}
+
+/// The shapes that draw a solid stroke (one that isn't `is_see_through`).
+pub fn solid_stroke_shapes(s: &Stroke, xf: &Xf, dark: bool, out: &mut Vec<Shape>) {
+    if s.points.is_empty() {
+        return;
+    }
+    let color = display_color(s.color, dark);
     let pts: Vec<Pos2> = s.points.iter().map(|p| xf.to_screen(p.x, p.y)).collect();
     let base = (s.width * xf.scale).max(0.6);
     match s.brush {
         Brush::Highlighter => {}
         Brush::Felt => {
             if pts.len() == 1 {
-                painter.circle_filled(pts[0], base * 0.5, color);
+                out.push(Shape::circle_filled(pts[0], base * 0.5, color));
                 return;
             }
-            painter.add(Shape::line(pts.clone(), egui::Stroke::new(base, color)));
-            painter.circle_filled(pts[0], base * 0.5, color);
-            painter.circle_filled(*pts.last().unwrap(), base * 0.5, color);
+            let (first, last) = (pts[0], pts[pts.len() - 1]);
+            out.push(Shape::line(pts, egui::Stroke::new(base, color)));
+            out.push(Shape::circle_filled(first, base * 0.5, color));
+            out.push(Shape::circle_filled(last, base * 0.5, color));
         }
         Brush::Fountain | Brush::Brush => {
             let widths: Vec<f32> = (0..pts.len())
@@ -159,21 +187,36 @@ fn paint_stroke_kept(painter: &Painter, s: &Stroke, xf: &Xf, dark: bool, keep: b
                     (base * p.w * f).max(0.5)
                 })
                 .collect();
-            variable_width_line(painter, &pts, &widths, color);
+            variable_width_shapes(&pts, &widths, color, out);
         }
     }
 }
 
 /// A line whose width changes along it, with soft edges.
 pub fn variable_width_line(painter: &Painter, pts: &[Pos2], widths: &[f32], color: Color32) {
-    if pts.len() == 1 {
-        painter.circle_filled(pts[0], widths[0] * 0.5, color);
+    let mut shapes = Vec::new();
+    variable_width_shapes(pts, widths, color, &mut shapes);
+    painter.extend(shapes);
+}
+
+/// The shapes of `variable_width_line`: soft edges, except on an e-ink screen.
+pub fn variable_width_shapes(pts: &[Pos2], widths: &[f32], color: Color32, out: &mut Vec<Shape>) {
+    if pts.is_empty() {
         return;
     }
+    if pts.len() == 1 {
+        out.push(Shape::circle_filled(pts[0], widths[0] * 0.5, color));
+        return;
+    }
+    let soft = !eink();
+    // Vertices across the line at each point: soft edge, ink, ink, soft edge (or just the ink).
+    let per: u32 = if soft { 4 } else { 2 };
     let mut mesh = Mesh::default();
     let clear = Color32::TRANSPARENT;
     let feather = 0.8;
     let n = pts.len();
+    mesh.reserve_vertices(n * per as usize);
+    mesh.reserve_triangles((n - 1) * 2 * (per as usize - 1));
     for i in 0..n {
         let prev = pts[i.saturating_sub(1)];
         let next = pts[(i + 1).min(n - 1)];
@@ -182,25 +225,31 @@ pub fn variable_width_line(painter: &Painter, pts: &[Pos2], widths: &[f32], colo
             d = vec2(1.0, 0.0);
         }
         let normal = vec2(-d.y, d.x).normalized();
-        let hw = (widths[i] * 0.5 - feather * 0.5).max(0.15);
         let p = pts[i];
-        mesh.colored_vertex(p + normal * (hw + feather), clear);
-        mesh.colored_vertex(p + normal * hw, color);
-        mesh.colored_vertex(p - normal * hw, color);
-        mesh.colored_vertex(p - normal * (hw + feather), clear);
+        if soft {
+            let hw = (widths[i] * 0.5 - feather * 0.5).max(0.15);
+            mesh.colored_vertex(p + normal * (hw + feather), clear);
+            mesh.colored_vertex(p + normal * hw, color);
+            mesh.colored_vertex(p - normal * hw, color);
+            mesh.colored_vertex(p - normal * (hw + feather), clear);
+        } else {
+            let hw = (widths[i] * 0.5).max(0.3);
+            mesh.colored_vertex(p + normal * hw, color);
+            mesh.colored_vertex(p - normal * hw, color);
+        }
     }
     for i in 0..(n as u32 - 1) {
-        let a = i * 4;
-        let b = (i + 1) * 4;
-        for k in 0..3 {
+        let a = i * per;
+        let b = (i + 1) * per;
+        for k in 0..per - 1 {
             mesh.add_triangle(a + k, a + k + 1, b + k);
             mesh.add_triangle(a + k + 1, b + k + 1, b + k);
         }
     }
-    painter.add(Shape::mesh(mesh));
+    out.push(Shape::mesh(mesh));
     if color.a() == 255 {
-        painter.circle_filled(pts[0], widths[0] * 0.5, color);
-        painter.circle_filled(pts[n - 1], widths[n - 1] * 0.5, color);
+        out.push(Shape::circle_filled(pts[0], widths[0] * 0.5, color));
+        out.push(Shape::circle_filled(pts[n - 1], widths[n - 1] * 0.5, color));
     }
 }
 

@@ -4,19 +4,21 @@ Pen Notes is a notebook for writing and drawing with a pen or your finger. It is
 <ul>
 <li>Felt pen, fountain pen and calligraphy brush, with pressure on active pens.</li>
 <li>A highlighter that never gets darker where it overlaps, and faded ink colours.</li>
-<li>Eraser for whole strokes or just the ink under it. Scribble over writing to erase it.</li>
+<li>Eraser for whole strokes or just the ink under it. Scribble over writing to erase it, formulas and fractions included.</li>
 <li>Lasso: select, move, resize, recolour, copy and paste, also to another page.</li>
 <li>Hold to snap: draw a shape and keep the pen still to make it clean; keep holding and move to change its size or form.</li>
 <li>Type with the keyboard right on the page: headings, lists and to-do boxes.</li>
 <li>Ruler and laser pointer.</li>
 <li>Pen only: the pen writes, fingers scroll and zoom, a resting hand does nothing.</li>
+<li>E-ink tablets are recognised: no animations or shadows, crisp ink, a clean refresh when the page changes.</li>
 </ul>
 
 <b>Pages</b>
 <ul>
-<li>Blank, lined, squared or dotted paper; one page or two side by side; dark mode.</li>
+<li>Blank, lined, squared or dotted paper; one page or two side by side (held sideways); dark mode.</li>
+<li>Flags: flag the pages that matter, then show only those or export just those as PDF.</li>
 <li>Ready-made layouts: Cornell notes, planners, to-do lists, trackers, meeting notes, music staves and more.</li>
-<li>Tidy pages: crooked lines are levelled, lined up and evenly spaced, by hand or each time you turn the page.</li>
+<li>Tidy pages: crooked lines are levelled, lined up and evenly spaced, with fractions, exponents and limits kept whole, by hand or each time you turn the page.</li>
 <li>Editable charts: function plots, Bode, Nyquist, step response, pole-zero, root locus and phase portraits.</li>
 <li>My symbols: draw a symbol once, insert it anywhere.</li>
 </ul>

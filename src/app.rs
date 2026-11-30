@@ -13,7 +13,8 @@ mod colors;
 mod home;
 mod icons;
 mod motion;
-use motion::{icon_button_ex, thickness_row};
+use motion::{anim, icon_button_ex, thickness_row};
+mod ink_cache;
 mod symbols;
 mod template_picker;
 mod text_cards;
@@ -182,6 +183,20 @@ pub struct PenNotesApp {
     last_change: f64,
     screen: Screen,
     show_sidebar: bool,
+    /// Only the flagged pages are shown, in this notebook (its id).
+    flagged_only: Option<String>,
+    /// Pages side by side right now: two pages only when the screen is wider than tall.
+    cols_now: usize,
+    /// The page area, pages side by side and filter of the last frame, to keep the place when
+    /// one of them changes.
+    place: Option<(Rect, usize, bool)>,
+    /// Fingers on the screen in "pen only" mode: where and when each one came down (a tap on a
+    /// page's ribbon flags it).
+    finger_down: HashMap<u64, (Pos2, f64, bool)>,
+    /// The ink of the pages in view, kept as triangles from one frame to the next.
+    ink_cache: ink_cache::InkCache,
+    /// When the e-ink screen was last given a clean refresh.
+    eink_refreshed: f64,
 
     tool: Tool,
     pen_brush: Brush,
@@ -338,6 +353,12 @@ impl PenNotesApp {
             last_change: 0.0,
             screen: Screen::Editor,
             show_sidebar: true,
+            flagged_only: None,
+            cols_now: 0,
+            place: None,
+            finger_down: HashMap::new(),
+            ink_cache: Default::default(),
+            eink_refreshed: f64::MIN,
             tool: Tool::Pen,
             pen_brush: Brush::Felt,
             pen_color: PEN_COLORS[0],
@@ -555,7 +576,7 @@ impl PenNotesApp {
         // Screenshot test: draw with a pretend pen (see `test_pen`).
         if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_PEN").is_ok() {
             let mut nb = Notebook::new("Pen test");
-            nb.pattern = if std::env::var("PEN_NOTES_TEST_PEN").as_deref() == Ok("tidy") { Pattern::Lines } else { Pattern::Dots };
+            nb.pattern = if matches!(std::env::var("PEN_NOTES_TEST_PEN").as_deref(), Ok("tidy" | "math")) { Pattern::Lines } else { Pattern::Dots };
             nb.pages = vec![Page::default(), Page::default()];
             app.lib.notebooks.insert(0, nb);
             app.lib.current = 0;
@@ -596,6 +617,22 @@ impl PenNotesApp {
                 _ => {}
             }
         }
+        // Screenshot test: six pages, the second and fifth flagged ("only": just those shown).
+        if app.screenshot.is_some() {
+            if let Ok(mode) = std::env::var("PEN_NOTES_TEST_FLAGS") {
+                let nb = &mut app.lib.notebooks[app.lib.current];
+                while nb.pages.len() < 6 {
+                    let k = nb.pages.len() % 3;
+                    let copy = nb.pages[k].clone();
+                    nb.pages.push(copy);
+                }
+                nb.pages[1].flagged = true;
+                nb.pages[4].flagged = true;
+                if mode == "only" {
+                    app.flagged_only = Some(nb.id.clone());
+                }
+            }
+        }
         if app.screenshot.is_some() && std::env::var("PEN_NOTES_THEME").as_deref() == Ok("light") {
             app.lib.dark_mode = false;
         }
@@ -616,6 +653,22 @@ impl PenNotesApp {
         if !app.lib.guide_done && app.store.is_some() {
             app.open_guide(0.0);
         }
+        // Screenshot test: the e-ink look.
+        if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_EINK").is_ok() {
+            app.lib.eink = true;
+        }
+        // An e-ink tablet: no animations, crisp ink, and the screen redrawn only when something
+        // changes. Looked at once; the ••• menu turns it on or off.
+        #[cfg(target_os = "android")]
+        if !app.lib.eink_auto_done {
+            app.lib.eink_auto_done = true;
+            if crate::android_eink::is_eink() {
+                app.lib.eink = true;
+                app.show_toast_for("E-ink screen: animations off, crisp ink (\u{2022}\u{2022}\u{2022} menu)", 0.0, 5.0);
+            }
+            app.touch_local(0.0);
+        }
+        crate::ink::set_eink(app.lib.eink);
         setup_style(&cc.egui_ctx, app.lib.dark_mode);
         app
     }
@@ -666,7 +719,9 @@ impl PenNotesApp {
         }
         self.lib.current = e.notebook;
         let mut back_pages = Vec::new();
-        for (page, before) in e.pages {
+        for (page, mut before) in e.pages {
+            // Flags are not part of the writing: undo leaves them as they are.
+            before.flagged = self.lib.notebooks[e.notebook].pages[page].flagged;
             let current = std::mem::replace(&mut self.lib.notebooks[e.notebook].pages[page], before);
             back_pages.push((page, current));
         }
@@ -680,14 +735,54 @@ impl PenNotesApp {
         self.touch(now);
     }
 
-    fn cols(&self) -> usize {
+    /// Pages side by side: "Two pages" shows two only while the screen is wider than tall (on a
+    /// tablet held upright, one page fills the width instead of two small ones).
+    fn wanted_cols(&self, screen: Rect) -> usize {
         match self.lib.layout {
             Layout::OnePage => 1,
-            Layout::TwoPages => 2,
+            Layout::TwoPages if screen.width() >= screen.height() => 2,
+            Layout::TwoPages => 1,
         }
     }
+    fn cols(&self) -> usize {
+        match (self.cols_now, self.lib.layout) {
+            (0, Layout::OnePage) => 1,
+            (0, Layout::TwoPages) => 2,
+            (c, _) => c,
+        }
+    }
+    /// Only the flagged pages are shown (the filter is on for this notebook and some page is flagged).
+    fn filtering(&self) -> bool {
+        self.flagged_only.as_deref() == Some(self.nb().id.as_str()) && self.nb().pages.iter().any(|p| p.flagged)
+    }
+    /// Where `page` is among the pages shown (None: hidden by the filter).
+    fn slot_of(&self, page: usize) -> Option<usize> {
+        let pages = &self.nb().pages;
+        if !self.filtering() {
+            return (page < pages.len()).then_some(page);
+        }
+        pages.get(page)?.flagged.then(|| pages[..page].iter().filter(|p| p.flagged).count())
+    }
+    /// The page shown at `slot`.
+    fn page_in_slot(&self, slot: usize) -> Option<usize> {
+        if !self.filtering() {
+            return (slot < self.nb().pages.len()).then_some(slot);
+        }
+        self.nb().pages.iter().enumerate().filter(|(_, p)| p.flagged).nth(slot).map(|(i, _)| i)
+    }
+    /// How many pages are shown.
+    fn slot_count(&self) -> usize {
+        if self.filtering() { self.nb().pages.iter().filter(|p| p.flagged).count() } else { self.nb().pages.len() }
+    }
+    /// The page `rows` rows of pages after (or before) `page`, among the pages shown.
+    fn page_rows_away(&self, page: usize, rows: isize) -> usize {
+        let slot = self.slot_of(page).unwrap_or(0) as isize;
+        let last = self.slot_count().saturating_sub(1) as isize;
+        let to = (slot + rows * self.cols() as isize).clamp(0, last.max(0)) as usize;
+        self.page_in_slot(to).unwrap_or(page)
+    }
     fn rows(&self) -> usize {
-        self.nb().pages.len().div_ceil(self.cols())
+        self.slot_count().div_ceil(self.cols())
     }
     fn stride(&self) -> f32 {
         PAGE_H + PAGE_GAP
@@ -701,22 +796,94 @@ impl PenNotesApp {
         ((self.rows() as f32 - 1.0) * self.stride()).max(0.0) + PAGE_H * 0.5
     }
     fn page_xf(&self, view: Rect, page: usize) -> Xf {
-        page_xf_free(self.lib.layout, self.scroll_y, self.scroll_x, self.zoom, view, page)
+        match self.slot_of(page) {
+            Some(slot) => page_xf_free(self.cols(), self.scroll_y, self.scroll_x, self.zoom, view, slot),
+            // Hidden by the filter: far away, so it is neither drawn nor touched.
+            None => Xf { origin: pos2(-1.0e7, -1.0e7), scale: self.scale_for(view) },
+        }
     }
     /// Page shown in the middle of the view.
     fn current_page(&self, view: Rect) -> usize {
         let scale = self.scale_for(view);
         let mid = self.scroll_y + (view.height() * 0.5 - VIEW_MARGIN) / scale;
         let row = (mid / self.stride()).floor().max(0.0) as usize;
-        (row.min(self.rows().saturating_sub(1))) * self.cols()
+        let slot = row.min(self.rows().saturating_sub(1)) * self.cols();
+        self.page_in_slot(slot).unwrap_or(0)
     }
     fn page_at(&self, view: Rect, p: Pos2) -> Option<usize> {
         (0..self.nb().pages.len()).find(|&i| self.page_xf(view, i).page_rect().contains(p))
     }
     fn go_to_page(&mut self, page: usize, now: f64) {
-        let row = page / self.cols();
+        if self.slot_of(page).is_none() {
+            // A page the filter hides: show all the pages again, and glide to it from here.
+            self.flagged_only = None;
+            self.place = self.place.map(|(v, c, _)| (v, c, false));
+        }
+        let row = self.slot_of(page).unwrap_or(page) / self.cols();
         let target = (row as f32 * self.stride()).clamp(0.0, self.max_scroll());
         self.glide = Some((self.scroll_y, target, now));
+        self.fling = 0.0;
+    }
+    /// The page whose bookmark ribbon is at `p` (screen), big enough to tap with a finger.
+    fn ribbon_at(&self, view: Rect, p: Pos2) -> Option<usize> {
+        (0..self.nb().pages.len()).find(|&i| {
+            let r = self.page_xf(view, i).rect_to_screen(ribbon_rect());
+            let grow = vec2(((44.0 - r.width()) * 0.5).max(4.0), ((52.0 - r.height()) * 0.5).max(4.0));
+            r.intersects(view) && r.expand2(grow).contains(p)
+        })
+    }
+
+    /// Flags or unflags a page. Not an undo step: like a bookmark, it isn't part of the writing.
+    fn toggle_flag(&mut self, page: usize, now: f64) {
+        let was_filtering = self.filtering();
+        let Some(pg) = self.nb_mut().pages.get_mut(page) else { return };
+        pg.flagged = !pg.flagged;
+        let on = pg.flagged;
+        self.touch(now);
+        if was_filtering && !self.filtering() {
+            // The last flagged page: all pages are shown again, from this one.
+            self.flagged_only = None;
+            self.place = self.place.map(|(v, c, _)| (v, c, false));
+            self.scroll_y = (page / self.cols()) as f32 * self.stride();
+            self.glide = None;
+        }
+        let text = if on { format!("Page {} flagged", page + 1) } else { format!("Page {}: flag removed", page + 1) };
+        self.show_toast_for(text, now, 1.4);
+    }
+
+    /// Shows only the flagged pages, or all of them again.
+    fn set_flagged_only(&mut self, on: bool, now: f64) {
+        if on && !self.nb().pages.iter().any(|p| p.flagged) {
+            self.show_toast_for("No flagged pages yet: tap the ribbon at the top of a page to flag it", now, 2.6);
+            return;
+        }
+        self.flagged_only = on.then(|| self.nb().id.clone());
+        self.selection = None;
+        // `canvas_input` keeps the place (or goes to the next flagged page).
+    }
+
+    /// The view's size or the number of pages side by side changed (the screen turned, the
+    /// window was resized, a filter was set): what was at the top of the view stays at the top
+    /// (the same page, at the same height on it), whatever the new size of the pages.
+    fn keep_place(&mut self, old_cols: usize, old_filtering: bool) {
+        let top = self.scroll_y;
+        let row = (top / self.stride()).floor().max(0.0);
+        let within = (top - row * self.stride()).min(PAGE_H);
+        // The page that was there, by the old way of showing pages.
+        let old_slot = row as usize * old_cols.max(1);
+        let n = self.nb().pages.len();
+        let page = if old_filtering {
+            self.nb().pages.iter().enumerate().filter(|(_, p)| p.flagged).nth(old_slot).map(|(i, _)| i)
+        } else {
+            Some(old_slot.min(n.saturating_sub(1)))
+        };
+        let Some(page) = page.filter(|&p| p < n) else { return };
+        // Hidden now (only flagged pages are shown): the next page shown, from its top.
+        let shown = (page..n).find(|&i| self.slot_of(i).is_some()).or_else(|| (0..page).rev().find(|&i| self.slot_of(i).is_some()));
+        let Some(to) = shown else { return };
+        let row = (self.slot_of(to).unwrap_or(0) / self.cols()) as f32;
+        self.scroll_y = if to == page { row * self.stride() + within } else { row * self.stride() };
+        self.glide = None;
         self.fling = 0.0;
     }
 
@@ -789,6 +956,18 @@ impl PenNotesApp {
 
     fn show_toast(&mut self, text: impl Into<String>, now: f64) {
         self.toast = Some((text.into(), now));
+    }
+
+    /// E-ink: one clean refresh of the whole screen, a moment after this frame is shown, which
+    /// wipes away the shadows earlier pictures leave (the screen flashes once, as an e-reader's
+    /// does when it turns a page). Not twice in a row.
+    fn eink_refresh(&mut self, now: f64) {
+        if !self.lib.eink || now - self.eink_refreshed < 0.8 {
+            return;
+        }
+        self.eink_refreshed = now;
+        #[cfg(target_os = "android")]
+        crate::android_eink::refresh(250);
     }
     /// A message that stays `secs` seconds (toasts normally last 3 s).
     fn show_toast_for(&mut self, text: impl Into<String>, now: f64, secs: f64) {
@@ -910,7 +1089,7 @@ impl PenNotesApp {
         let w = galley.size().x.max(220.0) + 40.0;
         let r = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 52.0), vec2(w, 50.0));
         let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(80) };
-        painter.add(shadow.as_shape(r, CornerRadius::same(16)));
+        painter.add(soft_shadow(shadow).as_shape(r, CornerRadius::same(16)));
         painter.rect_filled(r, 16.0, Color32::from_rgb(0x2A, 0x2A, 0x33));
         painter.galley(pos2(r.center().x - galley.size().x / 2.0, r.top() + 9.0), galley, Color32::WHITE);
         let bar = Rect::from_min_size(pos2(r.left() + 20.0, r.bottom() - 13.0), vec2(r.width() - 40.0, 4.0));
@@ -1185,6 +1364,18 @@ impl PenNotesApp {
     fn canvas_input(&mut self, ui: &mut Ui, view: Rect) {
         self.last_view = view;
         let ctx = ui.ctx().clone();
+        // The screen turned or the window changed size, the layout or the filter changed: the
+        // page in view stays in view.
+        let cols = self.wanted_cols(ctx.content_rect());
+        let filtering = self.filtering();
+        match self.place {
+            Some((old_view, old_cols, old_filter)) if (old_view.size() - view.size()).length() > 0.5 || old_cols != cols || old_filter != filtering => {
+                self.cols_now = cols;
+                self.keep_place(old_cols, old_filter);
+            }
+            _ => self.cols_now = cols,
+        }
+        self.place = Some((view, cols, filtering));
         let resp = ui.interact(view, ui.id().with("canvas"), Sense::click_and_drag());
         let (now, dt) = {
             let t = ctx.input(|i| i.time);
@@ -1304,10 +1495,13 @@ impl PenNotesApp {
         let life = if self.laser_mode == LaserMode::Trail { 0.7 } else { 0.05 };
         self.laser.retain(|(_, _, t)| now - t < life);
 
-        // Inertia after a hand / touch fling, and page glides.
+        // Inertia after a hand / touch fling, and page glides. On an e-ink screen neither: the
+        // page stops where the finger leaves it, and a page turn jumps straight to the page (then
+        // the screen gets one clean refresh, as an e-reader's does).
         let panning = matches!(self.active, Some(Active::Pan));
+        let eink = self.lib.eink;
         if !panning && !two_fingers && self.fingers.is_empty() {
-            if self.fling.abs() > 5.0 {
+            if self.fling.abs() > 5.0 && !eink {
                 self.scroll_y += self.fling * dt;
                 self.fling *= (-dt * 4.0).exp();
             } else {
@@ -1315,11 +1509,14 @@ impl PenNotesApp {
             }
         }
         if let Some((from, to, t0)) = self.glide {
-            let t = ((now - t0) / PAGE_TURN_TIME).clamp(0.0, 1.0) as f32;
+            let t = if eink { 1.0 } else { ((now - t0) / PAGE_TURN_TIME).clamp(0.0, 1.0) as f32 };
             let e = 1.0 - (1.0 - t).powi(3);
             self.scroll_y = from + (to - from) * e;
             if t >= 1.0 {
                 self.glide = None;
+                if eink && (to - from).abs() > self.stride() * 0.5 {
+                    self.eink_refresh(now);
+                }
             }
         }
 
@@ -1360,11 +1557,12 @@ impl PenNotesApp {
             });
             let cur = self.current_page(view);
             if next {
-                let n = (cur + self.cols()).min(self.nb().pages.len() - 1);
-                self.go_to_page(n, now);
+                let to = self.page_rows_away(cur, 1);
+                self.go_to_page(to, now);
             }
             if prev {
-                self.go_to_page(cur.saturating_sub(self.cols()), now);
+                let to = self.page_rows_away(cur, -1);
+                self.go_to_page(to, now);
             }
             if del {
                 self.delete_selection(now);
@@ -1489,6 +1687,26 @@ impl PenNotesApp {
                 }
                 continue;
             }
+            // A finger tap (no scrolling) on a page's ribbon flags it.
+            match phase {
+                egui::TouchPhase::Start => {
+                    self.finger_down.insert(id, (pos, now, false));
+                }
+                egui::TouchPhase::Move => {
+                    if let Some(d) = self.finger_down.get_mut(&id) {
+                        d.2 |= (pos - d.0).length() > 12.0;
+                    }
+                }
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    if let Some((start, t, moved)) = self.finger_down.remove(&id) {
+                        if phase == egui::TouchPhase::End && !moved && now - t < 0.6 && self.pen_touch.is_none() {
+                            if let Some(page) = self.ribbon_at(view, start) {
+                                self.toggle_flag(page, now);
+                            }
+                        }
+                    }
+                }
+            }
             match phase {
                 egui::TouchPhase::Start => {
                     if view.contains(pos) {
@@ -1542,6 +1760,11 @@ impl PenNotesApp {
 
     fn begin(&mut self, p: Pos2, view: Rect, now: f64) {
         let tool = self.tool;
+        // The bookmark ribbon at the top of a page flags it, whatever the tool.
+        if let Some(page) = self.ribbon_at(view, p) {
+            self.toggle_flag(page, now);
+            return;
+        }
         if tool == Tool::Hand {
             self.active = Some(Active::Pan);
             self.glide = None;
@@ -1644,9 +1867,25 @@ impl PenNotesApp {
         let pressure = self.pressure;
         let delta = self.last_pointer.map(|l| p - l).unwrap_or(Vec2::ZERO);
         self.last_pointer = Some(p);
-        let (layout, sy, sx, zoom) = (self.lib.layout, self.scroll_y, self.scroll_x, self.zoom);
+        let (cols, sy, sx, zoom) = (self.cols(), self.scroll_y, self.scroll_x, self.zoom);
         let lasso_mode = self.lasso_mode;
-        let xf_of = |page: usize| page_xf_free(layout, sy, sx, zoom, view, page);
+        let filter = self.filtering();
+        let mut k = 0;
+        let slots: Vec<Option<usize>> = self
+            .nb()
+            .pages
+            .iter()
+            .map(|p| {
+                (!filter || p.flagged).then(|| {
+                    k += 1;
+                    k - 1
+                })
+            })
+            .collect();
+        let xf_of = |page: usize| match slots.get(page).copied().flatten() {
+            Some(slot) => page_xf_free(cols, sy, sx, zoom, view, slot),
+            None => Xf { origin: pos2(-1.0e7, -1.0e7), scale: 1.0 },
+        };
         let mut erase_seg: Option<(usize, Pos2, Pos2)> = None;
         let mut move_by: Option<(usize, Vec2)> = None;
         let mut resize_to: Option<(usize, Pos2)> = None;
@@ -2180,13 +2419,37 @@ impl PenNotesApp {
             if !rect.intersects(view) {
                 continue;
             }
-            let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 22, spread: 0, color: Color32::from_black_alpha(if dark { 150 } else { 38 }) };
-            painter.add(shadow.as_shape(rect, CornerRadius::same(2)));
+            if self.lib.eink {
+                // No shadow on e-ink (a grey smudge there): a thin edge instead.
+                painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, if dark { Color32::from_gray(110) } else { Color32::from_gray(150) }), egui::StrokeKind::Outside);
+            } else {
+                let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 22, spread: 0, color: Color32::from_black_alpha(if dark { 150 } else { 38 }) };
+                painter.add(soft_shadow(shadow).as_shape(rect, CornerRadius::same(2)));
+            }
             let pp = painter.with_clip_rect(rect.intersect(view));
             self.paint_page_content(&ctx, &pp, &xf, i, false);
             if dark {
                 pp.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, Color32::from_gray(52)), egui::StrokeKind::Inside);
             }
+        }
+        // Bookmark ribbons: red on flagged pages, a faint outline to tap on the others.
+        let hover = ctx.pointer_hover_pos().and_then(|p| self.ribbon_at(view, p));
+        for i in 0..n {
+            let xf = self.page_xf(view, i);
+            let r = xf.rect_to_screen(ribbon_rect());
+            if !r.intersects(view) {
+                continue;
+            }
+            let hovered = hover == Some(i);
+            if self.nb().pages[i].flagged {
+                draw_ribbon(&painter, r, Some(FLAG_COLOR), egui::Stroke::new(if hovered { 1.5 } else { 0.0 }, FLAG_COLOR.gamma_multiply(0.7)));
+            } else {
+                let c = if hovered { FLAG_COLOR } else if dark { Color32::from_gray(96) } else { Color32::from_gray(190) };
+                draw_ribbon(&painter, r, None, egui::Stroke::new(if hovered { 1.6 } else { 1.1 }, c));
+            }
+        }
+        if hover.is_some() && self.active.is_none() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
         // A selection being dragged: on top of every page, so it can travel to another page.
@@ -2231,7 +2494,10 @@ impl PenNotesApp {
 
         // Ink being drawn (a highlighter is drawn with its page, under the ink).
         let now = ctx.input(|i| i.time);
-        // Ink just scribbled out fades away.
+        // Ink just scribbled out fades away (on an e-ink screen it's just gone).
+        if self.lib.eink {
+            self.fades.clear();
+        }
         self.fades.retain(|(_, _, at)| now - at < SCRIBBLE_FADE);
         if !self.fades.is_empty() {
             for (page, strokes, at) in &self.fades {
@@ -2407,6 +2673,11 @@ impl PenNotesApp {
 
     /// The page half way through its tidying glide, while it lasts.
     fn tidy_frame(&mut self, page: usize, now: f64) -> Option<Page> {
+        if self.lib.eink {
+            // No glide on e-ink: the writing is simply in its new place.
+            self.tidy_anim = None;
+            return None;
+        }
         let (id, p, from, at) = self.tidy_anim.as_ref()?;
         if *p != page || *id != self.nb().id {
             return None;
@@ -2551,16 +2822,74 @@ impl PenNotesApp {
             highlights.push((s, false));
         }
         crate::see_through::paint_highlighter(painter, xf, dark, &highlights);
-        for (si, s) in pg.strokes.iter().enumerate() {
-            if s.brush == Brush::Highlighter || moved(si) || !clip.intersects(xf.rect_to_screen(s.bounds())) {
-                continue;
-            }
+        // The small page pictures draw long strokes with a third of their points.
+        let solid = |s: &Stroke, xf: &Xf, out: &mut Vec<Shape>| {
             if thumbnail && s.points.len() > 12 {
-                // Cheaper drawing for the small page pictures.
                 let pts: Vec<Pos2> = s.points.iter().step_by(3).chain(s.points.last()).map(|p| xf.to_screen(p.x, p.y)).collect();
-                painter.add(Shape::line(pts, egui::Stroke::new((s.width * xf.scale).max(0.6), display_color(s.color, dark))));
+                out.push(Shape::line(pts, egui::Stroke::new((s.width * xf.scale).max(0.6), display_color(s.color, dark))));
             } else {
-                paint_stroke(painter, s, xf, dark);
+                solid_stroke_shapes(s, xf, dark, out);
+            }
+        };
+        // The rest of the ink, in the order it was drawn: solid ink from the triangles kept from
+        // the last frame (see `ink_cache`), see-through ink (faded colours) in between.
+        let see_through: Vec<usize> = pg.strokes.iter().enumerate().filter(|(si, s)| s.brush != Brush::Highlighter && !moved(*si) && is_see_through(s)).map(|(si, _)| si).collect();
+        let ppp = ctx.pixels_per_point();
+        let left_out = |si: usize| {
+            if moved(si) {
+                1
+            } else if is_see_through(&pg.strokes[si]) {
+                2
+            } else {
+                0
+            }
+        };
+        let content = ink_cache::content_key(&pg.strokes, left_out, dark, crate::ink::eink(), thumbnail, ppp);
+        let key = (ink_cache::notebook_key(&self.lib.notebooks[nb_idx].id), page, thumbnail);
+        let options = ctx.tessellation_options(|o| *o);
+        let kept = self.ink_cache.page_ink(key, content, xf, clip, ppp, options, |covers, xf| {
+            let mut runs: Vec<Vec<Shape>> = vec![Vec::new()];
+            for (si, s) in pg.strokes.iter().enumerate() {
+                if s.brush == Brush::Highlighter || moved(si) {
+                    continue;
+                }
+                if is_see_through(s) {
+                    runs.push(Vec::new());
+                    continue;
+                }
+                if covers.intersects(s.bounds()) {
+                    solid(s, xf, runs.last_mut().expect("a run"));
+                }
+            }
+            runs
+        });
+        match kept {
+            Some(runs) => {
+                for (i, run) in runs.into_iter().enumerate() {
+                    if !run.is_empty() {
+                        painter.add(Shape::Mesh(run));
+                    }
+                    if let Some(s) = see_through.get(i).and_then(|&si| pg.strokes.get(si)) {
+                        if clip.intersects(xf.rect_to_screen(s.bounds())) {
+                            paint_stroke(painter, s, xf, dark);
+                        }
+                    }
+                }
+            }
+            // The zoom is changing: each stroke in view, as it is now.
+            None => {
+                for (si, s) in pg.strokes.iter().enumerate() {
+                    if s.brush == Brush::Highlighter || moved(si) || !clip.intersects(xf.rect_to_screen(s.bounds())) {
+                        continue;
+                    }
+                    if is_see_through(s) {
+                        paint_stroke(painter, s, xf, dark);
+                    } else {
+                        let mut shapes = Vec::new();
+                        solid(s, xf, &mut shapes);
+                        painter.extend(shapes);
+                    }
+                }
             }
         }
     }
@@ -2570,7 +2899,7 @@ impl PenNotesApp {
     fn live_stroke(&self, now: f64) -> Option<(usize, Stroke, bool)> {
         let Some(Active::Ink { page, stroke, snap, last, pen, smooth_w, .. }) = &self.active else { return None };
         if let Some(s) = snap {
-            let t = ((now - s.at) / SNAP_MORPH).clamp(0.0, 1.0) as f32;
+            let t = if crate::ink::eink() { 1.0 } else { ((now - s.at) / SNAP_MORPH).clamp(0.0, 1.0) as f32 };
             if t < 1.0 {
                 let e = 1.0 - (1.0 - t).powi(3);
                 let points = s.from.iter().zip(&s.to).map(|(a, b)| {
@@ -2616,8 +2945,15 @@ impl PenNotesApp {
             let avail = ui.available_width();
             let (title_rect, _) = ui.allocate_exact_size(vec2((avail - right_w).max(60.0), 44.0), Sense::hover());
             let n = self.nb().pages.len();
-            let page_no = view.map(|v| self.current_page(v) + 1).unwrap_or(1);
-            let mut sub = if self.cols() == 2 && page_no < n {
+            let page = view.map(|v| self.current_page(v)).unwrap_or(0);
+            let page_no = page + 1;
+            let mut sub = if self.filtering() {
+                let pair = self.slot_of(page).and_then(|s| self.page_in_slot(s + 1)).filter(|_| self.cols() == 2);
+                match pair {
+                    Some(q) => format!("Flagged pages {}, {} of {}", page_no, q + 1, n),
+                    None => format!("Flagged page {page_no} of {n}"),
+                }
+            } else if self.cols() == 2 && page_no < n {
                 format!("Pages {}–{} of {}", page_no, page_no + 1, n)
             } else {
                 format!("Page {page_no} of {n}")
@@ -2698,13 +3034,11 @@ impl PenNotesApp {
         head(ui, "View");
         let mut layout = self.lib.layout;
         ui.radio_value(&mut layout, Layout::OnePage, "One page");
-        ui.radio_value(&mut layout, Layout::TwoPages, "Two pages side by side");
+        ui.radio_value(&mut layout, Layout::TwoPages, "Two pages side by side").on_hover_text("While the screen is wider than tall");
         if layout != self.lib.layout {
-            let cur = view.map(|v| self.current_page(v)).unwrap_or(0);
+            // The page in view stays in view (see `keep_place`).
             self.lib.layout = layout;
-            self.zoom = 1.0;
             self.scroll_x = 0.0;
-            self.scroll_y = (cur / self.cols()) as f32 * self.stride();
             self.glide = None;
             self.touch_local(now);
         }
@@ -2713,6 +3047,23 @@ impl PenNotesApp {
             self.lib.dark_mode = dark;
             setup_style(ui.ctx(), dark);
             self.touch_local(now);
+        }
+        let mut eink = self.lib.eink;
+        if ui.checkbox(&mut eink, "E-ink screen").on_hover_text("No animations or shadows, crisp ink, and the screen redrawn only when something changes").changed() {
+            self.lib.eink = eink;
+            self.lib.eink_auto_done = true;
+            crate::ink::set_eink(eink);
+            setup_style(ui.ctx(), self.lib.dark_mode);
+            self.touch_local(now);
+        }
+        #[cfg(target_os = "android")]
+        if self.lib.eink {
+            if crate::android_eink::can_refresh() && ui.button("Refresh the screen").on_hover_text("Wipes away the shadows of earlier pictures (the screen flashes once)").clicked() {
+                ui.close();
+                self.eink_refreshed = f64::MIN;
+                self.eink_refresh(now);
+            }
+            ui.small("On a Boox, choose Fast or Ultrafast for Pen Notes\nin the E-Ink Center: the pen keeps up better.");
         }
         if ui.button("Reset zoom").clicked() {
             self.zoom = 1.0;
@@ -2748,6 +3099,15 @@ impl PenNotesApp {
         ui.separator();
         head(ui, "Page");
         let cur_page = view.map(|v| self.current_page(v)).unwrap_or(0);
+        let flagged = self.nb().pages.get(cur_page).is_some_and(|p| p.flagged);
+        if ui.button(if flagged { format!("Remove the flag from page {}", cur_page + 1) } else { format!("Flag page {}", cur_page + 1) }).on_hover_text("Or tap the ribbon at the top of the page").clicked() {
+            ui.close();
+            self.toggle_flag(cur_page, now);
+        }
+        let mut only = self.filtering();
+        if ui.checkbox(&mut only, "Show only flagged pages").changed() {
+            self.set_flagged_only(only, now);
+        }
         if ui.button("Layout of this page\u{2026}").on_hover_text("Cornell notes, planners, to-do lists, music paper\u{2026}").clicked() {
             ui.close();
             self.open_template_picker(PickerMode::ChangePage { page: cur_page });
@@ -2845,16 +3205,94 @@ impl PenNotesApp {
         }
     }
 
-    fn tool_bar(&mut self, ui: &mut Ui) {
+    /// The toolbar takes two rows (tools and colours, then the tool's options) when one row
+    /// wouldn't fit: a tablet held upright, a narrow window.
+    fn toolbar_two_rows(&self, ctx: &egui::Context) -> bool {
+        ctx.content_rect().width() < TOOLBAR_ONE_ROW_WIDTH
+    }
+
+    /// The tool buttons, the selected one's soft background sliding from tool to tool.
+    fn tool_buttons(&mut self, ui: &mut Ui) {
         let dark = self.lib.dark_mode;
         let t = Theme::of(dark);
-        let fg = t.fg;
-        let now = ui.ctx().input(|i| i.time);
         let tools = [Tool::Hand, Tool::Pen, Tool::Highlighter, Tool::Eraser, Tool::Lasso, Tool::Text, Tool::Ruler, Tool::Laser];
+        let slide_bg = ui.painter().add(Shape::Noop);
+        let first_left = ui.cursor().left();
+        let mut sel_rect: Option<Rect> = None;
+        for tool in tools {
+            let tip = match tool {
+                Tool::Hand => "Hand: scroll and swipe between pages (V)",
+                Tool::Pen => "Pen (P)",
+                Tool::Highlighter => "Highlighter (H)",
+                Tool::Eraser => "Eraser (E)",
+                Tool::Lasso => "Lasso: select, move, resize (L)",
+                Tool::Text => "Text: tap the page and type (T)",
+                Tool::Laser => "Laser pointer (K)",
+                Tool::Ruler => "Ruler: straight lines (R)",
+            };
+            let pen_c = display_color(self.pen_color, dark);
+            let hl_c = display_color(self.hl_color, dark);
+            let brush = self.pen_brush;
+            let resp = icon_button_ex(ui, self.tool == tool, false, tip, t.fg, |p, r, _c| icons::draw_tool_icon(p, r, tool, pen_c, hl_c, brush, dark));
+            if self.tool == tool {
+                sel_rect = Some(resp.rect);
+            }
+            if resp.clicked() {
+                self.set_tool(tool);
+            }
+        }
+        if let Some(sr) = sel_rect {
+            let target = sr.left() - first_left;
+            let x = motion::ease_value(ui.ctx(), egui::Id::new("tool-slide"), target, 0.28);
+            let r = Rect::from_min_size(pos2(first_left + x, sr.top()), sr.size());
+            ui.painter().set(slide_bg, Shape::rect_filled(r, 10.0, t.accent_soft));
+        }
+    }
+
+    fn tool_bar(&mut self, ui: &mut Ui, two_rows: bool) {
+        let dark = self.lib.dark_mode;
+        let t = Theme::of(dark);
+        let now = ui.ctx().input(|i| i.time);
+        if self.tool != self.bar_tool {
+            self.bar_tool = self.tool;
+            self.tool_switched = now;
+        }
+        let fade = {
+            let f = (((now - self.tool_switched) / 0.25).clamp(0.0, 1.0)) as f32;
+            if f < 1.0 {
+                ui.ctx().request_repaint();
+            }
+            1.0 - (1.0 - f).powi(3)
+        };
+        if two_rows {
+            // Tools and as many colours as fit, then the tool's options below.
+            let max_swatches = (((ui.available_width() - 470.0) / 32.0).floor().max(2.0)) as usize;
+            ui.vertical(|ui| {
+                ui.add_space(1.0);
+                centred_pill(ui, egui::Id::new("tool-pill-row1"), 760.0, dark, |ui| {
+                    self.tool_buttons(ui);
+                    ui.add_space(6.0);
+                    separator_v(ui, dark);
+                    ui.add_space(6.0);
+                    self.color_row(ui, now, max_swatches);
+                });
+                ui.add_space(5.0);
+                if self.options_width() > 0.0 {
+                    let estimate = self.options_width() + 20.0;
+                    centred_pill(ui, egui::Id::new("tool-pill-row2"), estimate, dark, |ui| {
+                        ui.scope(|ui| {
+                            ui.multiply_opacity(fade);
+                            self.tool_options(ui, now);
+                        });
+                    });
+                }
+            });
+            return;
+        }
         // The toolbar is a floating pill, centred using its width from the last frame.
         let width_id = egui::Id::new("tool-pill-width");
         let swatches = if self.tool == Tool::Highlighter { HIGHLIGHTER_COLORS.len() } else { PEN_COLORS.len() };
-        let estimate = tools.len() as f32 * 40.0 + 34.0 + swatches as f32 * 30.0 + 34.0 + self.options_width() + 20.0;
+        let estimate = 8.0 * 40.0 + 34.0 + swatches as f32 * 30.0 + 34.0 + self.options_width() + 20.0;
         let last_w: f32 = ui.ctx().data(|d| d.get_temp(width_id)).unwrap_or(estimate);
         let pad = ((ui.available_width() - last_w) / 2.0).max(0.0);
         ui.horizontal_centered(|ui| {
@@ -2863,52 +3301,17 @@ impl PenNotesApp {
                 .fill(t.raised)
                 .stroke(egui::Stroke::new(1.0, t.line))
                 .corner_radius(16)
-                .shadow(egui::epaint::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 22 }) })
+                .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 22 }) }))
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        // The selected tool's soft background slides from tool to tool.
-                        let slide_bg = ui.painter().add(Shape::Noop);
-                        let first_left = ui.cursor().left();
-                        let mut sel_rect: Option<Rect> = None;
-                        for tool in tools {
-                            let tip = match tool {
-                                Tool::Hand => "Hand: scroll and swipe between pages (V)",
-                                Tool::Pen => "Pen (P)",
-                                Tool::Highlighter => "Highlighter (H)",
-                                Tool::Eraser => "Eraser (E)",
-                                Tool::Lasso => "Lasso: select, move, resize (L)",
-                                Tool::Text => "Text: tap the page and type (T)",
-                                Tool::Laser => "Laser pointer (K)",
-                                Tool::Ruler => "Ruler: straight lines (R)",
-                            };
-                            let pen_c = display_color(self.pen_color, dark);
-                            let hl_c = display_color(self.hl_color, dark);
-                            let brush = self.pen_brush;
-                            let resp = icon_button_ex(ui, self.tool == tool, false, tip, fg, |p, r, _c| icons::draw_tool_icon(p, r, tool, pen_c, hl_c, brush, dark));
-                            if self.tool == tool {
-                                sel_rect = Some(resp.rect);
-                            }
-                            if resp.clicked() {
-                                self.set_tool(tool);
-                            }
-                        }
-                        if let Some(sr) = sel_rect {
-                            let target = sr.left() - first_left;
-                            let x = motion::ease_value(ui.ctx(), egui::Id::new("tool-slide"), target, 0.28);
-                            let r = Rect::from_min_size(pos2(first_left + x, sr.top()), sr.size());
-                            ui.painter().set(slide_bg, Shape::rect_filled(r, 10.0, t.accent_soft));
-                        }
+                        self.tool_buttons(ui);
                         ui.add_space(6.0);
                         separator_v(ui, dark);
                         ui.add_space(6.0);
                         // Colours and the tool's options change with the tool: the bar eases to
                         // its new length (measured last frame) and the options fade in.
-                        if self.tool != self.bar_tool {
-                            self.bar_tool = self.tool;
-                            self.tool_switched = now;
-                        }
                         let rest_id = egui::Id::new("tool-pill-rest");
                         let measured: Option<f32> = ui.ctx().data(|d| d.get_temp(rest_id));
                         let target = measured.unwrap_or(swatches as f32 * 30.0 + 40.0 + self.options_width() + 20.0);
@@ -2921,13 +3324,8 @@ impl PenNotesApp {
                         );
                         child.set_clip_rect(rect.expand2(vec2(0.0, 6.0)).intersect(ui.clip_rect()));
                         child.spacing_mut().item_spacing.x = 4.0;
-                        self.color_row(&mut child, now);
+                        self.color_row(&mut child, now, usize::MAX);
                         if self.options_width() > 0.0 {
-                            let fade = (((now - self.tool_switched) / 0.25).clamp(0.0, 1.0)) as f32;
-                            let fade = 1.0 - (1.0 - fade).powi(3);
-                            if fade < 1.0 {
-                                ui.ctx().request_repaint();
-                            }
                             child.add_space(6.0);
                             separator_v(&mut child, dark);
                             child.add_space(6.0);
@@ -3072,28 +3470,42 @@ impl PenNotesApp {
         let cur = self.current_page(view);
         let n = self.nb().pages.len();
         let t = Theme::of(dark);
-        ui.add_space(10.0);
+        let filtering = self.filtering();
+        let flagged = self.nb().pages.iter().filter(|p| p.flagged).count();
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(14.0);
-            ui.label(egui::RichText::new("PAGES").size(11.0).strong().color(t.dim));
+            ui.label(egui::RichText::new(if filtering { "FLAGGED" } else { "PAGES" }).size(11.0).strong().color(if filtering { FLAG_COLOR } else { t.dim }));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(14.0);
-                ui.label(egui::RichText::new(format!("{n}")).size(11.0).color(t.dim));
+                ui.add_space(6.0);
+                let tip = if filtering {
+                    "Show all pages"
+                } else if flagged == 0 {
+                    "Show only flagged pages (tap the ribbon at the top of a page to flag it)"
+                } else {
+                    "Show only flagged pages"
+                };
+                let c = if filtering { FLAG_COLOR } else if flagged == 0 { t.dim.gamma_multiply(0.6) } else { t.fg };
+                if icon_button(ui, filtering, tip, c, draw_ribbon_icon).clicked() {
+                    self.set_flagged_only(!filtering, now);
+                }
+                ui.label(egui::RichText::new(if filtering { format!("{flagged} of {n}") } else { format!("{n}") }).size(11.0).color(t.dim));
             });
         });
-        ui.add_space(4.0);
         let cols = self.cols();
+        let shown: Vec<usize> = (0..n).filter(|&i| self.slot_of(i).is_some()).collect();
+        let cur_slot = self.slot_of(cur).unwrap_or(0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let w = (ui.available_width() - 24.0).max(60.0);
             let scale = w / PAGE_W;
             let h = PAGE_H * scale;
-            for i in 0..n {
+            for (slot, &i) in shown.iter().enumerate() {
                 let (outer, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h + 30.0), Sense::click());
-                let showing = i >= cur && i < cur + cols;
+                let showing = slot >= cur_slot && slot < cur_slot + cols;
                 let page_rect = Rect::from_min_size(pos2(outer.center().x - w / 2.0, outer.top() + 6.0), vec2(w, h));
                 if ui.is_rect_visible(page_rect) {
                     let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 28 }) };
-                    ui.painter().add(shadow.as_shape(page_rect, CornerRadius::same(3)));
+                    ui.painter().add(soft_shadow(shadow).as_shape(page_rect, CornerRadius::same(3)));
                     let xf = Xf { origin: page_rect.min, scale };
                     let p = ui.painter_at(page_rect);
                     self.paint_page_content(&ctx, &p, &xf, i, true);
@@ -3102,6 +3514,10 @@ impl PenNotesApp {
                     } else if resp.hovered() {
                         ui.painter().rect_stroke(page_rect, 4.0, egui::Stroke::new(1.5, t.dim), egui::StrokeKind::Outside);
                     }
+                    if self.nb().pages[i].flagged {
+                        let r = Rect::from_min_size(pos2(page_rect.right() - 20.0, page_rect.top() - 3.0), vec2(10.0, 17.0));
+                        draw_ribbon(ui.painter(), r, Some(FLAG_COLOR), egui::Stroke::NONE);
+                    }
                 }
                 let (num_c, num_font) = if showing { (t.accent_text, FontId::proportional(12.5)) } else { (t.dim, FontId::proportional(12.0)) };
                 ui.painter().text(pos2(outer.center().x, page_rect.bottom() + 13.0), Align2::CENTER_CENTER, format!("{}", i + 1), num_font, num_c);
@@ -3109,6 +3525,11 @@ impl PenNotesApp {
                     self.go_to_page(i, now);
                 }
                 resp.context_menu(|ui| {
+                    let flag = if self.nb().pages[i].flagged { "Remove flag" } else { "Flag page" };
+                    if ui.button(flag).clicked() {
+                        ui.close();
+                        self.toggle_flag(i, now);
+                    }
                     if ui.button("Page layout\u{2026}").clicked() {
                         ui.close();
                         self.open_template_picker(PickerMode::ChangePage { page: i });
@@ -3261,8 +3682,8 @@ impl PenNotesApp {
                         let Some(item) = items.get(row * per_row + k) else { break };
                         let (r, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let hov = ctx.animate_bool_with_time(resp.id.with("lift"), resp.hovered(), 0.16);
-                        let press = ctx.animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
+                        let hov = anim(&ctx, resp.id.with("lift"), resp.hovered(), 0.16);
+                        let press = anim(&ctx, resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
                         let lift = -4.0 * hov + 2.0 * press;
                         let page_r = Rect::from_min_size(r.min + vec2(0.0, lift), vec2(card_w, page_h));
                         match *item {
@@ -3317,7 +3738,7 @@ impl PenNotesApp {
                                     spread: 0,
                                     color: Color32::from_black_alpha(if dark { 150 } else { (32.0 + 18.0 * hov) as u8 }),
                                 };
-                                ui.painter().add(shadow.as_shape(page_r, CornerRadius::same(6)));
+                                ui.painter().add(soft_shadow(shadow).as_shape(page_r, CornerRadius::same(6)));
                                 let prev_current = self.lib.current;
                                 self.lib.current = i;
                                 let xf = Xf { origin: page_r.min, scale: card_w / PAGE_W };
@@ -3546,6 +3967,10 @@ impl PenNotesApp {
         let came_back = focused && !self.was_focused;
         let leaving = !focused && self.was_focused;
         self.was_focused = focused;
+        if leaving {
+            // Android may close the app while it's in the background: save now.
+            self.save_if_needed(now, true);
+        }
         if connected && !busy {
             let settled = self.sync_dirty && now - self.last_change > 4.0 && now - self.last_sync_try > 15.0;
             let due = now - self.last_sync_try > if focused { SYNC_EVERY } else { SYNC_EVERY * 4.0 };
@@ -3852,6 +4277,14 @@ impl PenNotesApp {
                 #[cfg(not(target_os = "android"))]
                 ui.checkbox(&mut self.open_after_export, "Open the PDF when it's saved");
                 ui.add_space(8.0);
+                let flagged: Vec<usize> = (0..total).filter(|&i| self.nb().pages[i].flagged).collect();
+                if !flagged.is_empty() && flagged.len() < total {
+                    let text = if flagged.len() == 1 { format!("Only the flagged page ({})", flagged[0] + 1) } else { format!("Only the {} flagged pages", flagged.len()) };
+                    if ui.button(text).clicked() {
+                        go = Some(flagged);
+                    }
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
                         keep = false;
@@ -4049,7 +4482,16 @@ impl PenNotesApp {
     fn paint_page_badge(&self, ui: &Ui, view: Rect) {
         let n = self.nb().pages.len();
         let cur = self.current_page(view) + 1;
-        let mut text = if self.cols() == 2 && cur < n { format!("{}–{} / {}", cur, cur + 1, n) } else { format!("{cur} / {n}") };
+        let mut text = if self.filtering() {
+            // Where this flagged page is among the flagged ones.
+            let k = self.slot_of(cur - 1).unwrap_or(0) + 1;
+            let total = self.slot_count();
+            if self.cols() == 2 && k < total { format!("Flagged {}–{} / {total}", k, k + 1) } else { format!("Flagged {k} / {total}") }
+        } else if self.cols() == 2 && cur < n {
+            format!("{}–{} / {}", cur, cur + 1, n)
+        } else {
+            format!("{cur} / {n}")
+        };
         if (self.zoom - 1.0).abs() > 0.01 {
             text = format!("{:.0} %   {text}", self.zoom * 100.0);
         }
@@ -4070,16 +4512,24 @@ impl PenNotesApp {
             self.toast = None;
             return;
         }
-        let alpha = ((3.0 - age).min(0.4) / 0.4) as f32;
-        let rise = (1.0 - (age / 0.25).min(1.0) as f32) * 10.0;
-        let galley = ui.painter().layout_no_wrap(text, FontId::proportional(14.0), Color32::WHITE.gamma_multiply(alpha));
-        let r = Rect::from_center_size(pos2(view.center().x, view.bottom() - 44.0 + rise), galley.size() + vec2(40.0, 18.0));
+        // E-ink: no fading in and out (every in-between frame is another slow redraw); it just
+        // goes away when its time is up.
+        let eink = self.lib.eink;
+        let alpha = if eink { 1.0 } else { ((3.0 - age).min(0.4) / 0.4) as f32 };
+        let rise = if eink { 0.0 } else { (1.0 - (age / 0.25).min(1.0) as f32) * 10.0 };
+        let wrap = (view.width() - 100.0).max(160.0);
+        let galley = ui.painter().layout(text, FontId::proportional(14.0), Color32::WHITE.gamma_multiply(alpha), wrap);
+        let r = Rect::from_center_size(pos2(view.center().x, view.bottom() - 35.0 - galley.size().y / 2.0 + rise), galley.size() + vec2(40.0, 18.0));
         let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha((70.0 * alpha) as u8) };
-        ui.painter().add(shadow.as_shape(r, CornerRadius::same(20)));
+        ui.painter().add(soft_shadow(shadow).as_shape(r, CornerRadius::same(20)));
         ui.painter().rect_filled(r, 20.0, Color32::from_rgba_unmultiplied(0x2A, 0x2A, 0x33, (240.0 * alpha) as u8));
-        ui.painter().circle_filled(pos2(r.left() + 16.0, r.center().y), 3.5, ACCENT.gamma_multiply(alpha));
+        ui.painter().circle_filled(pos2(r.left() + 16.0, r.top() + 9.0 + 8.5), 3.5, ACCENT.gamma_multiply(alpha));
         ui.painter().galley(r.min + vec2(28.0, 9.0), galley, Color32::WHITE);
-        ui.ctx().request_repaint();
+        if eink {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((3.0 - age).max(0.0) + 0.02));
+        } else {
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Screenshot test: gestures made with a pretend pen (page points).
@@ -4151,6 +4601,80 @@ impl PenNotesApp {
             }
             // The screenshot shows where everything ended up, not the glide.
             self.tidy_anim = None;
+        }
+        if what == "math" {
+            // The same formulas on both pages, a little off the rules: a fraction written one over
+            // the other, an exponent that doesn't reach the letters, a sum with its limits. Then the
+            // left page is tidied.
+            for page in 0..2 {
+                let mut put = |app: &mut Self, pts: Vec<Pos2>| app.test_gesture(ctx, page, &wobble(pts, 0.3), &[], true);
+                put(self, Self::test_word(62.0, 101.0, 5, 14.0));
+                put(self, Self::test_word(160.0, 101.0, 3, 14.0));
+                // y = (ab)/(cd) + x
+                put(self, Self::test_word(62.0, 150.0, 1, 14.0));
+                put(self, lerp(pos2(86.0, 147.0), pos2(98.0, 147.0), 8));
+                put(self, lerp(pos2(86.0, 153.0), pos2(98.0, 153.0), 8));
+                put(self, Self::test_word(110.0, 135.0, 2, 12.0));
+                put(self, lerp(pos2(105.0, 149.0), pos2(147.0, 150.0), 20));
+                put(self, Self::test_word(110.0, 163.0, 2, 12.0));
+                put(self, lerp(pos2(155.0, 150.0), pos2(167.0, 150.0), 8));
+                put(self, lerp(pos2(161.0, 144.0), pos2(161.0, 156.0), 8));
+                put(self, Self::test_word(175.0, 150.0, 1, 14.0));
+                // E = mc², the 2 clear of the letters
+                put(self, Self::test_word(62.0, 205.0, 1, 14.0));
+                put(self, lerp(pos2(86.0, 202.0), pos2(98.0, 202.0), 8));
+                put(self, lerp(pos2(86.0, 208.0), pos2(98.0, 208.0), 8));
+                put(self, Self::test_word(108.0, 205.0, 2, 14.0));
+                put(self, Self::test_word(143.0, 193.0, 1, 8.0));
+                // A sum, its limits over and under it, and what is summed
+                put(self, path(&[pos2(78.0, 251.0), pos2(62.0, 251.0), pos2(71.0, 262.0), pos2(62.0, 273.0), pos2(78.0, 273.0)], 10));
+                put(self, Self::test_word(66.0, 243.0, 1, 8.0));
+                put(self, Self::test_word(62.0, 281.0, 2, 7.0));
+                put(self, Self::test_word(86.0, 262.0, 3, 14.0));
+                put(self, Self::test_word(62.0, 318.0, 4, 14.0));
+                put(self, Self::test_word(145.0, 318.0, 5, 14.0));
+            }
+            let now = ctx.input(|i| i.time);
+            let nb = self.lib.current;
+            if self.tidy_page(nb, 0, now) {
+                self.show_toast_for("Page tidied \u{00b7} Undo puts it back", now, 2.4);
+            }
+            self.tidy_anim = None;
+        }
+        if what == "math-scribble" {
+            // Left: formulas scribbled out (a fraction back and forth, an equation up and down),
+            // an "m" written on a fraction bar, and a wave drawn across an axis through points.
+            // Right: the same before the scribbles.
+            for page in [1, 0] {
+                let mut put = |app: &mut Self, pts: Vec<Pos2>| app.test_gesture(ctx, page, &wobble(pts, 0.3), &[], true);
+                put(self, Self::test_word(80.0, 95.0, 2, 12.0));
+                put(self, lerp(pos2(75.0, 109.0), pos2(117.0, 110.0), 20));
+                put(self, Self::test_word(80.0, 123.0, 2, 12.0));
+                put(self, Self::test_word(70.0, 190.0, 1, 14.0));
+                put(self, lerp(pos2(92.0, 190.0), pos2(104.0, 190.0), 8));
+                put(self, lerp(pos2(114.0, 182.0), pos2(113.0, 197.0), 10));
+                put(self, lerp(pos2(124.0, 186.0), pos2(136.0, 186.0), 8));
+                put(self, lerp(pos2(124.0, 193.0), pos2(136.0, 193.0), 8));
+                put(self, Self::test_word(144.0, 190.0, 1, 14.0));
+                put(self, lerp(pos2(300.0, 120.0), pos2(331.0, 120.0), 16));
+                put(self, lerp(pos2(300.0, 220.0), pos2(520.0, 220.0), 60));
+                for x in [340.0, 380.0, 420.0, 460.0] {
+                    put(self, vec![pos2(x - 0.6, 219.6), pos2(x + 0.6, 220.4)]);
+                }
+                if page == 0 {
+                    let zig: Vec<Pos2> = (0..=12).map(|k| pos2(if k % 2 == 0 { 70.0 } else { 123.0 }, 85.0 + k as f32 * 4.0)).collect();
+                    put(self, path(&zig, 12));
+                    let updown: Vec<Pos2> = (0..=22).map(|k| pos2(64.0 + k as f32 * 4.6, if k % 2 == 0 { 177.0 } else { 204.0 })).collect();
+                    put(self, path(&updown, 8));
+                }
+                // The m, its feet through the bar.
+                put(self, path(&[pos2(302.0, 108.0), pos2(302.0, 123.0), pos2(302.0, 112.0), pos2(309.0, 105.0), pos2(316.0, 112.0), pos2(316.0, 123.0), pos2(316.0, 112.0), pos2(323.0, 105.0), pos2(330.0, 112.0), pos2(330.0, 123.0)], 8));
+                let wave: Vec<Pos2> = (0..=180).map(|i| {
+                    let x = 310.0 + i as f32;
+                    pos2(x, 220.0 - 26.0 * ((x - 340.0) / 80.0 * std::f32::consts::TAU).sin())
+                }).collect();
+                put(self, wave);
+            }
         }
         if what == "text" {
             // A finished text box under some handwriting, and a second one being typed.
@@ -4263,6 +4787,18 @@ impl PenNotesApp {
             self.active = Some(Active::Move { page, last: Pos2::ZERO, before });
             self.finish(1.0);
         }
+        // Screenshot test: start further down the notebook (page points from the top).
+        if self.frames == 5 {
+            if let Some(y) = std::env::var("PEN_NOTES_TEST_SCROLL").ok().and_then(|s| s.parse::<f32>().ok()) {
+                self.scroll_y = y;
+            }
+        }
+        // Screenshot test: the window changes size (like a tablet turned upright), e.g. "800x1180".
+        if self.frames == 40 {
+            if let Some((w, h)) = std::env::var("PEN_NOTES_TEST_RESIZE").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
+            }
+        }
         // Screenshot test: the welcome tour at a given card.
         if self.frames == 2 {
             if let Some(page) = std::env::var("PEN_NOTES_TEST_GUIDE").ok().and_then(|s| s.parse().ok()) {
@@ -4318,6 +4854,8 @@ impl eframe::App for PenNotesApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.keyboard.before(&ctx);
+        self.ink_cache.new_frame();
+        crate::ink::set_eink(self.lib.eink);
         let dark = self.lib.dark_mode;
         let now = ctx.input(|i| i.time);
         self.take_screenshot_when_ready(&ctx);
@@ -4331,6 +4869,8 @@ impl eframe::App for PenNotesApp {
             Screen::Library => {
                 self.finish_text(now, false);
                 self.watch_page_turns(None, now);
+                // The next notebook opened starts at its own place.
+                self.place = None;
                 self.handle_library_drops(&ctx);
                 let wide = ctx.content_rect().width() >= 760.0;
                 let mut open = self.lib_sidebar.unwrap_or(wide);
@@ -4356,10 +4896,11 @@ impl eframe::App for PenNotesApp {
                     .exact_size(56.0)
                     .frame(egui::Frame::new().fill(bar_fill).inner_margin(egui::Margin::symmetric(10, 4)).stroke(egui::Stroke::new(1.0, line)))
                     .show(ui, |ui| self.top_bar(ui, last_view));
+                let two_rows = self.toolbar_two_rows(&ctx);
                 egui::Panel::top("tools")
-                    .exact_size(60.0)
+                    .exact_size(if two_rows { 112.0 } else { 60.0 })
                     .frame(egui::Frame::new().fill(theme.desk).inner_margin(egui::Margin::symmetric(10, 6)))
-                    .show(ui, |ui| self.tool_bar(ui));
+                    .show(ui, |ui| self.tool_bar(ui, two_rows));
                 if self.show_sidebar {
                     if let Some(v) = last_view {
                         egui::Panel::left("pages")
@@ -4380,7 +4921,9 @@ impl eframe::App for PenNotesApp {
                     self.paint_pops(&ctx, &pp, view);
                     self.paint_page_badge(ui, view);
                     self.text_overlay(ui, view, now);
-                    if self.glide.is_some() || self.fling.abs() > 1.0 || self.active.is_some() {
+                    // While the pen is down, frames keep coming (on an e-ink screen only when the
+                    // pen moves: each frame there is a slow redraw of the screen).
+                    if self.glide.is_some() || self.fling.abs() > 1.0 || (self.active.is_some() && !self.lib.eink) {
                         ctx.request_repaint();
                     }
                     self.paint_toast(ui, view, now);
@@ -4435,15 +4978,72 @@ impl eframe::App for PenNotesApp {
 
 // ---------------------------------------------------------------------- helpers
 
-fn page_xf_free(layout: Layout, scroll_y: f32, scroll_x: f32, zoom: f32, view: Rect, page: usize) -> Xf {
-    let cols = match layout {
-        Layout::OnePage => 1,
-        Layout::TwoPages => 2,
-    };
+/// Below this window width the toolbar takes two rows (the pen's tools, colours and options
+/// need about this much in one row).
+const TOOLBAR_ONE_ROW_WIDTH: f32 = 1150.0;
+
+/// A floating pill centred in its row (using its width from the last frame).
+fn centred_pill(ui: &mut Ui, id: egui::Id, estimate: f32, dark: bool, add: impl FnOnce(&mut Ui)) {
+    let t = Theme::of(dark);
+    let last_w: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(estimate);
+    let pad = ((ui.available_width() - last_w) / 2.0).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        let pill = egui::Frame::new()
+            .fill(t.raised)
+            .stroke(egui::Stroke::new(1.0, t.line))
+            .corner_radius(16)
+            .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 22 }) }))
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    add(ui);
+                });
+            });
+        let w = pill.response.rect.width();
+        if (w - last_w).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(id, w));
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
+/// The colour of the bookmark ribbon of a flagged page.
+const FLAG_COLOR: Color32 = Color32::from_rgb(0xE0, 0x4B, 0x4B);
+
+/// The bookmark ribbon at the top right of a page (page points), sticking out above it a little.
+fn ribbon_rect() -> Rect {
+    Rect::from_min_max(pos2(PAGE_W - 50.0, -7.0), pos2(PAGE_W - 32.0, 26.0))
+}
+
+/// A bookmark ribbon with a V cut at the bottom: filled when the page is flagged, else outlined.
+fn draw_ribbon(p: &Painter, r: Rect, fill: Option<Color32>, outline: egui::Stroke) {
+    let notch = pos2(r.center().x, r.bottom() - r.width() * 0.45);
+    let pts = vec![r.left_top(), r.right_top(), r.right_bottom(), notch, r.left_bottom()];
+    match fill {
+        // Drawn as a fan from the top-left corner, which sees every corner of the V.
+        Some(c) => {
+            p.add(Shape::convex_polygon(pts, c, outline));
+        }
+        None => {
+            p.add(Shape::closed_line(pts, outline));
+        }
+    }
+}
+
+fn draw_ribbon_icon(p: &Painter, r: Rect, c: Color32) {
+    let rr = Rect::from_center_size(r.center(), vec2(r.width() * 0.42, r.height() * 0.62));
+    draw_ribbon(p, rr, None, egui::Stroke::new(1.6, c));
+}
+
+/// Where the page in `slot` (its place among the pages shown) is on screen.
+fn page_xf_free(cols: usize, scroll_y: f32, scroll_x: f32, zoom: f32, view: Rect, slot: usize) -> Xf {
+    let cols = cols.max(1);
     let c = cols as f32;
     let total_w = c * PAGE_W + (c - 1.0) * PAGE_GAP;
     let scale = ((view.width() - 2.0 * VIEW_MARGIN) / total_w).max(0.05) * zoom;
-    let (row, col) = (page / cols, page % cols);
+    let (row, col) = (slot / cols, slot % cols);
     let left = view.center().x - total_w * scale / 2.0 - scroll_x * scale;
     let x = left + col as f32 * (PAGE_W + PAGE_GAP) * scale;
     let y = view.top() + VIEW_MARGIN + (row as f32 * (PAGE_H + PAGE_GAP) - scroll_y) * scale;
@@ -4536,6 +5136,11 @@ fn sample_picture() -> egui::ColorImage {
     egui::ColorImage::new([w, h], px)
 }
 
+/// A shadow, or none on an e-ink screen (there it's only a grey smudge, slow to draw).
+fn soft_shadow(s: egui::epaint::Shadow) -> egui::epaint::Shadow {
+    if crate::ink::eink() { egui::epaint::Shadow::NONE } else { s }
+}
+
 pub fn setup_style(ctx: &egui::Context, dark: bool) {
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     let t = Theme::of(dark);
@@ -4545,8 +5150,8 @@ pub fn setup_style(ctx: &egui::Context, dark: bool) {
     v.window_stroke = egui::Stroke::new(1.0, t.line);
     v.window_corner_radius = CornerRadius::same(16);
     v.menu_corner_radius = CornerRadius::same(12);
-    v.window_shadow = egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(if dark { 140 } else { 45 }) };
-    v.popup_shadow = egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 35 }) };
+    v.window_shadow = soft_shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(if dark { 140 } else { 45 }) });
+    v.popup_shadow = soft_shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 35 }) });
     v.extreme_bg_color = if dark { Color32::from_rgb(0x13, 0x13, 0x16) } else { Color32::from_rgb(0xF6, 0xF4, 0xF0) };
     v.faint_bg_color = t.hover;
     v.hyperlink_color = t.accent_text;
@@ -4571,8 +5176,13 @@ pub fn setup_style(ctx: &egui::Context, dark: bool) {
     v.widgets.hovered.fg_stroke = egui::Stroke::new(1.5, t.fg);
     v.widgets.active.fg_stroke = egui::Stroke::new(1.5, t.fg);
     ctx.set_visuals(v);
+    // E-ink: soft edges only blur into grey specks there, and every in-between frame of an
+    // animation is another slow redraw of the screen.
+    let eink = crate::ink::eink();
+    ctx.tessellation_options_mut(|o| o.feathering = !eink);
     ctx.global_style_mut(|s| {
-        s.animation_time = 0.16;
+        s.animation_time = if eink { 0.0 } else { 0.16 };
+        s.scroll_animation = if eink { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
         s.spacing.button_padding = vec2(12.0, 6.0);
         s.spacing.item_spacing = vec2(8.0, 7.0);
         s.spacing.menu_margin = egui::Margin::same(8);
@@ -4673,7 +5283,7 @@ fn draw_folder_card(p: &Painter, r: Rect, dark: bool, hov: f32, tint: Color32) {
     let body_top = r.top() + r.height() * 0.30;
     let body = Rect::from_min_max(pos2(r.left(), body_top), pos2(r.right(), r.top() + r.height() * 0.86));
     let shadow = egui::epaint::Shadow { offset: [0, (4.0 + 4.0 * hov) as i8], blur: (12.0 + 8.0 * hov) as u8, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 35 }) };
-    p.add(shadow.as_shape(body, CornerRadius::same(14)));
+    p.add(soft_shadow(shadow).as_shape(body, CornerRadius::same(14)));
     let tab = Rect::from_min_size(pos2(body.left() + 10.0, body_top - 16.0), vec2(body.width() * 0.38, 28.0));
     p.rect_filled(tab, CornerRadius::same(9), back);
     p.rect_filled(body.translate(vec2(0.0, -8.0)), CornerRadius::same(14), back);

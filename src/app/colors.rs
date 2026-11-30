@@ -160,7 +160,9 @@ impl PenNotesApp {
     }
 
     /// The quick swatches, then the rainbow button that opens the whole palette.
-    pub(super) fn color_row(&mut self, ui: &mut Ui, now: f64) {
+    /// The colour swatches (at most `max`: on a narrow screen the first ones and the one in use)
+    /// and the button for the palette.
+    pub(super) fn color_row(&mut self, ui: &mut Ui, now: f64, max: usize) {
         let dark = self.lib.dark_mode;
         let t = Theme::of(dark);
         let hl = self.tool == Tool::Highlighter;
@@ -170,14 +172,21 @@ impl PenNotesApp {
             PEN_COLORS.iter().copied().zip(PEN_COLOR_NAMES).collect()
         };
         let cur = self.current_color();
+        let max = max.max(1);
+        let mut shown: Vec<usize> = (0..colors.len().min(max)).collect();
+        if let Some(sel) = colors.iter().position(|(c, _)| rgb(*c) == rgb(cur)) {
+            if sel >= max {
+                shown[max - 1] = sel;
+            }
+        }
         let mut in_row = false;
-        for (i, (c, name)) in colors.into_iter().enumerate() {
+        for (i, (c, name)) in colors.into_iter().enumerate().filter(|(i, _)| shown.contains(i)) {
             let selected = rgb(cur) == rgb(c);
             in_row |= selected;
             let (r, resp) = ui.allocate_exact_size(vec2(28.0, 32.0), Sense::click());
             let id = ui.id().with(("swatch", hl, i));
-            let sel_t = ui.ctx().animate_bool_with_time(id.with("sel"), selected, 0.18);
-            let hov_t = ui.ctx().animate_bool_with_time(id.with("hov"), resp.hovered(), 0.12);
+            let sel_t = anim(ui.ctx(), id.with("sel"), selected, 0.18);
+            let hov_t = anim(ui.ctx(), id.with("hov"), resp.hovered(), 0.12);
             let press = if resp.is_pointer_button_down_on() { 0.9 } else { 1.0 };
             let shown = display_color([c[0], c[1], c[2], 0xFF], dark);
             let radius = (9.5 + hov_t * 1.0 - sel_t * 0.5) * press;
@@ -196,7 +205,7 @@ impl PenNotesApp {
         // The rainbow button.
         let (r, resp) = ui.allocate_exact_size(vec2(30.0, 32.0), Sense::click());
         let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-        let hov_t = ui.ctx().animate_bool_with_time(ui.id().with("rainbow-hov"), resp.hovered() || open, 0.12);
+        let hov_t = anim(ui.ctx(), ui.id().with("rainbow-hov"), resp.hovered() || open, 0.12);
         let inner = if in_row { t.raised } else { display_color([cur[0], cur[1], cur[2], 0xFF], dark) };
         draw_rainbow(ui.painter(), r.center(), 10.5 + hov_t, inner);
         if in_row {
@@ -232,7 +241,7 @@ impl PenNotesApp {
         let mut swatch = |ui: &mut Ui, c: [u8; 3], name: String| {
             let (r, resp) = ui.allocate_exact_size(vec2(CELL, CELL), Sense::click());
             let sel = c == rgb(cur);
-            let hov = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.1);
+            let hov = anim(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.1);
             let radius = 8.5 + hov * 1.5;
             let shown = display_color([c[0], c[1], c[2], 0xFF], dark);
             if sel {

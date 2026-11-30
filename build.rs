@@ -6,11 +6,11 @@
 //! - If app/google-client.json exists (the "Desktop app" OAuth client downloaded
 //!   from Google Cloud, or {"client_id": "...", "client_secret": "..."}), build its key into the
 //!   app so every device can connect to Google Drive without typing it.
-//! - For Android, compile the small Java helper for the on-screen keyboard
-//!   (android/java/…/TextInput.java) into Android bytecode that goes inside the app's library. It
-//!   needs a Java compiler (JAVA_HOME or `javac`) and the Android SDK (ANDROID_HOME) with a
-//!   platform and build-tools; without them the app still builds, and the keyboard only types
-//!   plain letters.
+//! - For Android, compile the small Java helpers for the on-screen keyboard
+//!   (android/java/…/TextInput.java) and for e-ink screens (Eink.java) into Android bytecode that
+//!   goes inside the app's library. It needs a Java compiler (JAVA_HOME or `javac`) and the
+//!   Android SDK (ANDROID_HOME) with a platform and build-tools; without them the app still
+//!   builds, the keyboard only types plain letters and e-ink screens get no clean refresh.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -139,7 +139,8 @@ fn keyboard_helper() -> Result<(), String> {
             .arg(&android_jar)
             .arg("-d")
             .arg(&classes)
-            .arg("android/java/com/craftanything/pennotes/TextInput.java"),
+            .arg("android/java/com/craftanything/pennotes/TextInput.java")
+            .arg("android/java/com/craftanything/pennotes/Eink.java"),
         "javac",
     )?;
     let class_files: Vec<PathBuf> = std::fs::read_dir(classes.join("com/craftanything/pennotes"))

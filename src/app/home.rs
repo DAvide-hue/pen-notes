@@ -80,9 +80,9 @@ fn nav_row(ui: &mut Ui, depth: usize, selected: bool, kids: Option<bool>, label:
     let t = Theme::of(ui.visuals().dark_mode);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let ctx = ui.ctx().clone();
-    let sel = ctx.animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
-    let hov = ctx.animate_bool_with_time(resp.id.with("hov"), resp.hovered() && !selected, 0.12);
-    let down = ctx.animate_bool_with_time(resp.id.with("down"), resp.is_pointer_button_down_on(), 0.08);
+    let sel = anim(&ctx, resp.id.with("sel"), selected, 0.18);
+    let hov = anim(&ctx, resp.id.with("hov"), resp.hovered() && !selected, 0.12);
+    let down = anim(&ctx, resp.id.with("down"), resp.is_pointer_button_down_on(), 0.08);
     let row = r.shrink2(vec2(2.0 + down, 1.0 + down * 0.5));
     if hov > 0.0 {
         ui.painter().rect_filled(row, 9.0, t.hover.gamma_multiply(hov));
@@ -97,7 +97,7 @@ fn nav_row(ui: &mut Ui, depth: usize, selected: bool, kids: Option<bool>, label:
     let arrow = Rect::from_center_size(pos2(x0 + 7.0, row.center().y), vec2(18.0, 26.0));
     let mut arrow_hit = false;
     if let Some(open) = kids {
-        let turn = ctx.animate_bool_with_time(resp.id.with("open"), open, 0.18);
+        let turn = anim(&ctx, resp.id.with("open"), open, 0.18);
         let a = turn * std::f32::consts::FRAC_PI_2;
         let (c, s) = (a.cos(), a.sin());
         let rot = |v: Vec2| vec2(v.x * c - v.y * s, v.x * s + v.y * c);
@@ -194,7 +194,7 @@ impl PenNotesApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                let hov = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+                let hov = anim(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
                 ui.painter().circle_filled(r.center(), 11.0, t.hover.gamma_multiply(hov));
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, "+", FontId::proportional(17.0), t.dim.lerp_to_gamma(t.fg, hov));
                 if resp.on_hover_text("New folder").clicked() {

@@ -11,7 +11,9 @@ account, no subscription, no ads, no tracking.
 - Felt pen, fountain pen and calligraphy brush, with pressure (active pens on Android).
 - Highlighter that never gets darker where it overlaps, in any colour, and faded ink colours.
 - Eraser for whole strokes or just the ink under it, and **scribble to erase**: scratch back and
-  forth over writing and it's gone (Undo brings it back).
+  forth over writing and it's gone (Undo brings it back). It knows formulas: a fraction goes with
+  its bar and an equation with its signs, while an "m" written on a fraction bar or a wave drawn
+  across an axis erases nothing.
 - Lasso to select, move, resize, recolour, copy and paste ink, also from one page to another.
 - **Hold to snap**: draw a line, circle, ellipse, triangle, rectangle or polygon and keep the pen
   still, and it becomes a clean shape. Keep holding and move to change its size or form (a circle becomes an
@@ -20,14 +22,21 @@ account, no subscription, no ads, no tracking.
 - **Typed text**: pick the T tool, tap the page and type, with headings, bullets and to-do boxes.
   On Android the on-screen keyboard works fully (accents, suggestions, swipe typing, dictation).
 - "Pen only" on Android: the pen writes, fingers scroll and zoom, a resting hand does nothing.
+- **E-ink tablets** (Boox and others): recognised by themselves, with no animations or shadows,
+  crisp ink and a clean refresh of the screen when the page changes.
 
 **Pages**
-- Blank, lined, squared or dotted paper in several colours, one page or two side by side.
+- Blank, lined, squared or dotted paper in several colours, one page or two side by side (two
+  when the screen is held sideways; turning it keeps your place).
+- **Flags**: tap the ribbon at the top of a page to flag it, then show only the flagged pages
+  (from the side bar or the ••• menu) or export just those as PDF.
 - Ready-made layouts: Cornell notes, daily, weekly and monthly planners, to-do lists, habit and
   budget trackers, meeting notes, lab reports, kanban boards, mind maps, music staves, millimetre
   and isometric paper and more.
 - **Tidy pages**: crooked lines are levelled, lined up and evenly spaced (on the rules on lined
-  paper), drawings keep their place. From the ••• menu, or by itself when you turn the page.
+  paper), drawings keep their place, and formulas stay whole: a fraction written one over the
+  other, exponents, indices and the limits of a sum go with their line. From the ••• menu, or by
+  itself when you turn the page.
 - Editable charts: function plots, Bode, Nyquist, step response, pole–zero, root locus and phase
   portraits, with your own colours and trajectories.
 - My symbols: draw Σ, α, ∫ or a logo once, insert it anywhere.

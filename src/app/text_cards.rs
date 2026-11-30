@@ -200,7 +200,7 @@ impl PenNotesApp {
                 .stroke(egui::Stroke::new(1.0, t.line))
                 .corner_radius(10)
                 .inner_margin(egui::Margin::symmetric(8, 4))
-                .shadow(egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 80 } else { 24 }) })
+                .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 80 } else { 24 }) }))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("# title  \u{00b7}  - list  \u{00b7}  [ ] to do").size(11.5).color(t.dim));

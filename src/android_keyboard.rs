@@ -39,7 +39,7 @@ extern "system" fn changed(_env: *mut jni::sys::JNIEnv, _class: jni::sys::jclass
     }
 }
 
-fn with_env<T>(f: impl FnOnce(&mut Env) -> Result<T, Error>) -> Option<T> {
+pub(crate) fn with_env<T>(f: impl FnOnce(&mut Env) -> Result<T, Error>) -> Option<T> {
     let ctx = ndk_context::android_context();
     if ctx.vm().is_null() {
         return None;
@@ -82,6 +82,26 @@ fn load(_env: &mut Env) -> Result<Global<JClass<'static>>, Error> {
 
 #[cfg(pen_notes_keyboard)]
 fn load(env: &mut Env) -> Result<Global<JClass<'static>>, Error> {
+    let class = helper_class(env, "com.craftanything.pennotes.TextInput")?;
+    // SAFETY: `changed` is a static native method taking no arguments and returning nothing.
+    let methods = [unsafe { NativeMethod::from_raw_parts(jni_str!("changed"), jni_str!("()V"), changed as *mut std::ffi::c_void) }];
+    match unsafe { env.register_native_methods(&class, &methods) } {
+        Ok(()) => WAKES.store(true, Ordering::Relaxed),
+        Err(e) => {
+            env.exception_clear();
+            eprintln!("Android keyboard: no wake-up call ({e:?})");
+        }
+    }
+    Ok(class)
+}
+
+/// The class loader for the Java helpers built into this library, made the first time one is
+/// needed (None if it couldn't be).
+#[cfg(pen_notes_keyboard)]
+static LOADER: OnceLock<Option<Global<JObject<'static>>>> = OnceLock::new();
+
+#[cfg(pen_notes_keyboard)]
+fn new_loader(env: &mut Env) -> Result<Global<JObject<'static>>, Error> {
     // SAFETY: a global reference to the Application, valid while the app runs (see ndk_context).
     let app = unsafe { JObject::from_raw(env, ndk_context::android_context().context().cast()) };
     let parent = env.call_method(&app, jni_str!("getClassLoader"), jni_sig!("()Ljava/lang/ClassLoader;"), &[])?.l()?;
@@ -95,21 +115,32 @@ fn load(env: &mut Env) -> Result<Global<JClass<'static>>, Error> {
         jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
         &[JValue::Object(&buffer), JValue::Object(&parent)],
     )?;
-    let name = env.new_string("com.craftanything.pennotes.TextInput")?;
-    let class = env
-        .call_method(&loader, jni_str!("loadClass"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"), &[JValue::Object(&name)])?
-        .l()?;
-    let class = env.cast_local::<JClass>(class)?;
-    // SAFETY: `changed` is a static native method taking no arguments and returning nothing.
-    let methods = [unsafe { NativeMethod::from_raw_parts(jni_str!("changed"), jni_str!("()V"), changed as *mut std::ffi::c_void) }];
-    match unsafe { env.register_native_methods(&class, &methods) } {
-        Ok(()) => WAKES.store(true, Ordering::Relaxed),
+    env.new_global_ref(loader)
+}
+
+/// One of the Java helpers built into this library (TextInput, Eink), by its full class name.
+#[cfg(pen_notes_keyboard)]
+pub(crate) fn helper_class(env: &mut Env, name: &str) -> Result<Global<JClass<'static>>, Error> {
+    let loader = LOADER.get_or_init(|| match new_loader(env) {
+        Ok(l) => Some(l),
         Err(e) => {
             env.exception_clear();
-            eprintln!("Android keyboard: no wake-up call ({e:?})");
+            eprintln!("Android: the Java helpers couldn't be loaded ({e:?})");
+            None
         }
-    }
+    });
+    let Some(loader) = loader.as_ref() else { return Err(Error::NullPtr("the Java helpers couldn't be loaded")) };
+    let name = env.new_string(name)?;
+    let class = env
+        .call_method(loader, jni_str!("loadClass"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"), &[JValue::Object(&name)])?
+        .l()?;
+    let class = env.cast_local::<JClass>(class)?;
     env.new_global_ref(class)
+}
+
+#[cfg(not(pen_notes_keyboard))]
+pub(crate) fn helper_class(_env: &mut Env, _name: &str) -> Result<Global<JClass<'static>>, Error> {
+    Err(Error::NullPtr("the Java helpers weren't built into this copy"))
 }
 
 /// Whether the keyboard wakes the app up when it types.

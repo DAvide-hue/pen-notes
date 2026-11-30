@@ -251,7 +251,7 @@ pub fn notebook_pdf(nb: &Notebook, pages: &[usize], opts: PdfOptions, mut pixels
         // An imported PDF page goes in as the bottom picture.
         let flat;
         let page = if page.background.is_some() {
-            flat = Page { strokes: page.strokes.clone(), pictures: page.all_pictures().cloned().collect(), background: None, template: page.template };
+            flat = Page { strokes: page.strokes.clone(), pictures: page.all_pictures().cloned().collect(), background: None, template: page.template, flagged: false };
             &flat
         } else {
             page

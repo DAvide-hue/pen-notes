@@ -184,8 +184,8 @@ impl PenNotesApp {
                                 resp.scroll_to_me(Some(egui::Align::Center));
                                 pk.shown = true;
                             }
-                            let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
-                            let hov = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.14);
+                            let sel = anim(ui.ctx(), resp.id.with("sel"), selected, 0.18);
+                            let hov = anim(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.14);
                             let page_r = Rect::from_min_size(r.min + vec2(0.0, -3.0 * hov), vec2(CARD_W, page_h));
                             let shadow = egui::epaint::Shadow {
                                 offset: [0, (2.0 + 4.0 * hov) as i8],
@@ -193,7 +193,7 @@ impl PenNotesApp {
                                 spread: 0,
                                 color: Color32::from_black_alpha(if dark { 120 } else { 28 }),
                             };
-                            ui.painter().add(shadow.as_shape(page_r, CornerRadius::same(4)));
+                            ui.painter().add(soft_shadow(shadow).as_shape(page_r, CornerRadius::same(4)));
                             let p = ui.painter_at(page_r);
                             let xf = Xf { origin: page_r.min, scale: CARD_W / PAGE_W };
                             match choice {
@@ -244,7 +244,7 @@ impl PenNotesApp {
                     for (i, (name, c)) in TINTS.iter().enumerate() {
                         let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
                         let col = display_color([c[0], c[1], c[2], 0xFF], dark);
-                        let s = ui.ctx().animate_bool_with_time(resp.id.with("s"), pk.tint as usize == i, 0.15);
+                        let s = anim(ui.ctx(), resp.id.with("s"), pk.tint as usize == i, 0.15);
                         ui.painter().circle_filled(r.center(), 9.0 + s, col);
                         if s > 0.0 {
                             ui.painter().circle_stroke(r.center(), 12.0, egui::Stroke::new(2.0, t.accent_text.gamma_multiply(s)));
