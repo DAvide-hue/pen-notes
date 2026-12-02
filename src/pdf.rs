@@ -356,16 +356,40 @@ pub fn notebook_pdf(nb: &Notebook, pages: &[usize], opts: PdfOptions, mut pixels
     out
 }
 
-/// Where exported PDFs go: Downloads (or Documents, or home) on a computer, the app's folder on Android.
-pub fn export_dir() -> Option<PathBuf> {
+/// Where exported PDFs go, best first: the first that can be written is used. On a computer:
+/// Downloads (or Documents, or home). On Android: Download/Pen Notes, which every file manager
+/// and a computer over USB can see (it needs "All files access"); otherwise the app's folder in
+/// shared storage (Android/data/…, reachable over USB); last the app's private folder.
+pub fn export_dirs() -> Vec<PathBuf> {
     #[cfg(not(target_os = "android"))]
     {
-        dirs::download_dir().or_else(dirs::document_dir).or_else(dirs::home_dir)
+        dirs::download_dir().or_else(dirs::document_dir).or_else(dirs::home_dir).into_iter().collect()
     }
     #[cfg(target_os = "android")]
     {
-        crate::ANDROID_DATA_DIR.get().map(|d| d.join("exports"))
+        let mut out = vec![PathBuf::from(ANDROID_DOWNLOAD).join("Pen Notes")];
+        out.extend(crate::ANDROID_EXTERNAL_DIR.get().map(|d| d.join("exports")));
+        out.extend(crate::ANDROID_DATA_DIR.get().map(|d| d.join("exports")));
+        out
     }
+}
+
+/// The tablet's Download folder.
+#[cfg(target_os = "android")]
+pub const ANDROID_DOWNLOAD: &str = "/storage/emulated/0/Download";
+
+/// How to tell someone where a saved file is: "Download › Pen Notes" rather than a long path.
+pub fn folder_name(dir: &Path) -> String {
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(rest) = dir.strip_prefix(ANDROID_DOWNLOAD) {
+            return std::iter::once("Download".to_owned()).chain(rest.iter().map(|c| c.to_string_lossy().into_owned())).collect::<Vec<_>>().join(" \u{203a} ");
+        }
+        if let Ok(rest) = dir.strip_prefix("/storage/emulated/0") {
+            return rest.iter().map(|c| c.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" \u{203a} ");
+        }
+    }
+    dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Open a file (or a folder, `reveal` selects the file in it) with the computer's own apps.

@@ -42,7 +42,8 @@ account, no subscription, no ads, no tracking.
 - My symbols: draw Σ, α, ∫ or a logo once, insert it anywhere.
 
 **Bringing notes in and out**
-- Import PDFs and write on them; export notebooks as PDF.
+- Import PDFs and write on them; export notebooks as PDF (into Downloads; on Android into
+  Download › Pen Notes once "All files access" is allowed).
 - Import notes from other apps through the files they export: PDF, SVG drawings (for example from
   MyScript Notes / Nebo), pictures (long scrolls are cut into pages), Xournal++, InkML, Evernote
   (.enex), Google Keep (Takeout), Word, OpenDocument, Markdown, HTML, text and ZIP archives. For

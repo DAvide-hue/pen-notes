@@ -31,6 +31,11 @@ use std::path::PathBuf;
 #[cfg(target_os = "android")]
 pub static ANDROID_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+/// The app's folder in shared storage (Android/data/<app>/files): reachable from a computer over
+/// USB, unlike ANDROID_DATA_DIR. Exported PDFs go there when Download can't be written.
+#[cfg(target_os = "android")]
+pub static ANDROID_EXTERNAL_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// The running Android app (for its current Activity).
 #[cfg(target_os = "android")]
 pub static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> = std::sync::OnceLock::new();
@@ -81,6 +86,9 @@ pub fn run_desktop(screenshot: Option<PathBuf>) -> eframe::Result {
 fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
     if let Some(dir) = android_app.internal_data_path() {
         let _ = ANDROID_DATA_DIR.set(dir.join("pen-notes"));
+    }
+    if let Some(dir) = android_app.external_data_path() {
+        let _ = ANDROID_EXTERNAL_DIR.set(dir);
     }
     let _ = ANDROID_APP.set(android_app.clone());
     // Hide Android's status bar so it doesn't sit over the app's top bar (swipe down from the top

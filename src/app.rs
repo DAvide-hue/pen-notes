@@ -4190,11 +4190,11 @@ impl PenNotesApp {
     }
 
     fn export_pdf(&mut self, pages: Vec<usize>, opts: crate::pdf::PdfOptions, now: f64) {
-        let Some(dir) = crate::pdf::export_dir() else {
+        let dirs = crate::pdf::export_dirs();
+        if dirs.is_empty() {
             self.show_toast("No folder to save the PDF in.", now);
             return;
-        };
-        let _ = std::fs::create_dir_all(&dir);
+        }
         let nb = self.nb().clone();
         let store = self.store.clone();
         let mem = &self.pictures_mem;
@@ -4208,13 +4208,27 @@ impl PenNotesApp {
         });
         let base = if self.export_name.trim().is_empty() { nb.name.clone() } else { self.export_name.trim().to_owned() };
         let name = if pages.len() == 1 { format!("{} - page {}", base, pages[0] + 1) } else { base };
-        let path = crate::pdf::free_path(&dir, &name);
-        match std::fs::write(&path, bytes) {
-            Ok(()) => {
+        // The first folder that takes the file (on Android, Download needs a permission).
+        let mut saved: Result<(PathBuf, PathBuf), std::io::Error> = Err(std::io::Error::other("no folder"));
+        for (k, dir) in dirs.iter().enumerate() {
+            let path = crate::pdf::free_path(dir, &name);
+            match std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, &bytes)) {
+                Ok(()) => {
+                    saved = Ok((dir.clone(), path));
+                    break;
+                }
+                Err(e) if k == 0 => saved = Err(e),
+                Err(_) => {}
+            }
+        }
+        match saved {
+            Ok((dir, path)) => {
                 let n = pages.len();
-                let folder = dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                let folder = crate::pdf::folder_name(&dir);
                 let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                self.show_toast(format!("Exported {n} page{} to {folder}: {file}", if n == 1 { "" } else { "s" }), now);
+                let fallback = dir != dirs[0];
+                let hint = if fallback { " (allow file access in the Save as PDF window to save in Download)" } else { "" };
+                self.show_toast_for(format!("Exported {n} page{} to {folder}: {file}{hint}", if n == 1 { "" } else { "s" }), now, if fallback { 6.0 } else { 3.0 });
                 #[cfg(not(target_os = "android"))]
                 if self.open_after_export {
                     crate::pdf::open_on_computer(&path, false);
@@ -4245,6 +4259,18 @@ impl PenNotesApp {
                 ui.checkbox(&mut opts.background_pattern, "Keep lines, grids and layouts");
                 #[cfg(not(target_os = "android"))]
                 ui.checkbox(&mut self.open_after_export, "Open the PDF when it's saved");
+                #[cfg(target_os = "android")]
+                {
+                    ui.add_space(4.0);
+                    if crate::android_files::has_access() {
+                        ui.small("Saved in Download \u{203a} Pen Notes.");
+                    } else {
+                        ui.small("To save in Download \u{203a} Pen Notes, Pen Notes needs\n\"All files access\" (otherwise: Android \u{203a} data).");
+                        if ui.small_button("Allow\u{2026}").clicked() {
+                            crate::android_files::open_settings();
+                        }
+                    }
+                }
                 ui.add_space(8.0);
                 let flagged: Vec<usize> = (0..total).filter(|&i| self.nb().pages[i].flagged).collect();
                 if !flagged.is_empty() && flagged.len() < total {
