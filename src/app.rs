@@ -1408,9 +1408,17 @@ impl PenNotesApp {
         });
         let scale = self.scale_for(view);
         let over_canvas = ptr.map(|p| view.contains(p)).unwrap_or(false);
+        // A menu or window over the pages (the ••• menu, Settings, a dialog), or the pointer on
+        // one: scrolling it or touching it must not scroll, zoom or write on the page underneath.
+        let covered = input_covered(&ctx);
+        if covered {
+            self.fingers.clear();
+            self.finger_down.clear();
+            self.fling = 0.0;
+        }
 
         // Zoom (pinch / ctrl + scroll), keeping the point under the pointer still.
-        if (zoom_delta - 1.0).abs() > 1e-4 && over_canvas && !(self.lib.pen_only && self.pen_touch.is_some()) {
+        if (zoom_delta - 1.0).abs() > 1e-4 && over_canvas && !covered && !(self.lib.pen_only && self.pen_touch.is_some()) {
             self.zoom = (self.zoom * zoom_delta).clamp(0.5, 4.0);
             if let Some(p) = ptr {
                 let new_scale = self.scale_for(view);
@@ -1432,13 +1440,13 @@ impl PenNotesApp {
             self.show_toast_for("Pen found: from now on only the pen writes, and fingers scroll.", now, PEN_BANNER_SECS);
         }
         let pen_only = self.lib.pen_only && cfg!(target_os = "android");
-        if pen_only {
+        if pen_only && !covered {
             self.pen_only_input(&ctx, view, now, dt, scale);
         }
 
         // Two fingers on a touch screen: scroll the pages.
         let two_fingers = multi.as_ref().map(|m| m.num_touches >= 2).unwrap_or(false) && !pen_only;
-        if let Some(mt) = multi.as_ref().filter(|_| !pen_only) {
+        if let Some(mt) = multi.as_ref().filter(|_| !pen_only && !covered) {
             if mt.num_touches >= 2 {
                 if matches!(self.active, Some(Active::Ink { .. }) | Some(Active::Ruler { .. }) | Some(Active::Lasso { .. })) {
                     self.active = None;
@@ -1451,7 +1459,7 @@ impl PenNotesApp {
         }
 
         // Trackpad / mouse wheel scrolling glides through the pages.
-        if over_canvas && (scroll.x != 0.0 || scroll.y != 0.0) && !modifiers.ctrl && !modifiers.command {
+        if over_canvas && !covered && (scroll.x != 0.0 || scroll.y != 0.0) && !modifiers.ctrl && !modifiers.command {
             self.scroll_y -= scroll.y / scale;
             self.scroll_x -= scroll.x / scale;
             self.glide = None;
@@ -1459,7 +1467,9 @@ impl PenNotesApp {
         }
 
         // Typing in a text box: a press anywhere else on the page ends it, and does nothing else.
-        if pressed && resp.hovered() && self.text_editor.is_some() && !pen_only {
+        if covered {
+            // A press that closes a menu does only that.
+        } else if pressed && resp.hovered() && self.text_editor.is_some() && !pen_only {
             self.finish_text(now, false);
         } else if pressed && resp.hovered() && !two_fingers && self.active.is_none() && !pen_only {
             if let Some(p) = ptr {
@@ -5361,6 +5371,17 @@ fn draw_chevron_left(p: &Painter, r: Rect, c: Color32) {
     let m = r.center();
     p.line_segment([m + vec2(4.0, -8.0), m + vec2(-4.0, 0.0)], s);
     p.line_segment([m + vec2(-4.0, 0.0), m + vec2(4.0, 8.0)], s);
+}
+
+/// Is something open over the pages, or is the pointer on something floating over them? Then the
+/// page takes no scrolling, zooming or new strokes: a menu or Popup, a dialog (Modal), or an
+/// area such as the symbols list or a text box's bar.
+fn input_covered(ctx: &egui::Context) -> bool {
+    if egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some()) {
+        return true;
+    }
+    let pos = ctx.input(|i| i.pointer.latest_pos());
+    pos.and_then(|p| ctx.layer_id_at(p)).is_some_and(|l| l.order != egui::Order::Background)
 }
 
 fn draw_sidebar_icon(p: &Painter, r: Rect, c: Color32) {
