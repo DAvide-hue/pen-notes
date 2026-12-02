@@ -41,7 +41,7 @@ fn cards() -> [Card; 9] {
         },
         Card {
             title: "Scribble to erase",
-            body: "Scratch back and forth over words and they're gone. Undo brings them back. If you'd rather use the eraser, turn it off in the \u{2022}\u{2022}\u{2022} menu.",
+            body: "Scratch back and forth over words and they're gone. Undo brings them back. If you'd rather use the eraser, turn it off in Settings (home screen, or the \u{2022}\u{2022}\u{2022} menu).",
             picture: scribble,
         },
         Card {

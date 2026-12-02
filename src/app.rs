@@ -289,6 +289,8 @@ pub struct PenNotesApp {
     chart_editor: Option<charts::ChartEditor>,
     /// "My symbols" list shown next to the page.
     symbols_open: bool,
+    /// The Settings window (home screen, or Settings… in the ••• menu).
+    settings_open: bool,
     symbol_pad: Option<symbols::SymbolPad>,
     symbol_prompt: Option<symbols::SymbolPrompt>,
     /// Choosing a page layout (new notebook, added pages, one page).
@@ -422,6 +424,7 @@ impl PenNotesApp {
             template_cache: HashMap::new(),
             chart_editor: None,
             symbols_open: false,
+            settings_open: false,
             symbol_pad: None,
             symbol_prompt: None,
             template_picker: None,
@@ -469,6 +472,10 @@ impl PenNotesApp {
                     app.pdf_job = Some(crate::pdf_import::Job::start("test".into(), bytes, target));
                 }
             }
+        }
+        // Screenshot test: the Settings window over the home screen.
+        if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_SETTINGS").is_ok() {
+            app.settings_open = true;
         }
         // Screenshot test: a notebook with every kind of chart, some symbols, an editor open.
         if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_CHARTS").is_ok() {
@@ -658,13 +665,13 @@ impl PenNotesApp {
             app.lib.eink = true;
         }
         // An e-ink tablet: no animations, crisp ink, and the screen redrawn only when something
-        // changes. Looked at once; the ••• menu turns it on or off.
+        // changes. Looked at once; Settings turns it on or off.
         #[cfg(target_os = "android")]
         if !app.lib.eink_auto_done {
             app.lib.eink_auto_done = true;
             if crate::android_eink::is_eink() {
                 app.lib.eink = true;
-                app.show_toast_for("E-ink screen: animations off, crisp ink (\u{2022}\u{2022}\u{2022} menu)", 0.0, 5.0);
+                app.show_toast_for("E-ink screen: animations off, crisp ink (Settings)", 0.0, 5.0);
             }
             app.touch_local(0.0);
         }
@@ -1713,7 +1720,7 @@ impl PenNotesApp {
                         self.fingers.insert(id, pos);
                         if !pen_ever_seen() && !self.pen_hint_shown && self.tool != Tool::Hand {
                             self.pen_hint_shown = true;
-                            self.show_toast("Only the pen writes, so fingers scroll. To write with a finger, turn off \"Pen only\" in the ••• menu.", now);
+                            self.show_toast("Only the pen writes, so fingers scroll. To write with a finger, turn off \"Pen only\" in Settings.", now);
                         }
                     }
                 }
@@ -3028,6 +3035,12 @@ impl PenNotesApp {
 
     fn more_menu(&mut self, ui: &mut Ui, now: f64, view: Option<Rect>) {
         ui.set_min_width(240.0);
+        // A short screen (a phone, a tablet held sideways) doesn't fit the whole menu: it scrolls.
+        let max_h = (ui.ctx().content_rect().height() - 90.0).max(160.0);
+        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([true, true]).show(ui, |ui| self.more_menu_items(ui, now, view));
+    }
+
+    fn more_menu_items(&mut self, ui: &mut Ui, now: f64, view: Option<Rect>) {
         let head = |ui: &mut Ui, text: &str| {
             ui.label(egui::RichText::new(text.to_uppercase()).size(11.0).strong().color(dim_color(ui.visuals().dark_mode)));
         };
@@ -3042,20 +3055,6 @@ impl PenNotesApp {
             self.glide = None;
             self.touch_local(now);
         }
-        let mut dark = self.lib.dark_mode;
-        if ui.checkbox(&mut dark, "Dark mode").changed() {
-            self.lib.dark_mode = dark;
-            setup_style(ui.ctx(), dark);
-            self.touch_local(now);
-        }
-        let mut eink = self.lib.eink;
-        if ui.checkbox(&mut eink, "E-ink screen").on_hover_text("No animations or shadows, crisp ink, and the screen redrawn only when something changes").changed() {
-            self.lib.eink = eink;
-            self.lib.eink_auto_done = true;
-            crate::ink::set_eink(eink);
-            setup_style(ui.ctx(), self.lib.dark_mode);
-            self.touch_local(now);
-        }
         #[cfg(target_os = "android")]
         if self.lib.eink {
             if crate::android_eink::can_refresh() && ui.button("Refresh the screen").on_hover_text("Wipes away the shadows of earlier pictures (the screen flashes once)").clicked() {
@@ -3063,7 +3062,6 @@ impl PenNotesApp {
                 self.eink_refreshed = f64::MIN;
                 self.eink_refresh(now);
             }
-            ui.small("On a Boox, choose Fast or Ultrafast for Pen Notes\nin the E-Ink Center: the pen keeps up better.");
         }
         if ui.button("Reset zoom").clicked() {
             self.zoom = 1.0;
@@ -3129,32 +3127,6 @@ impl PenNotesApp {
                 self.show_toast_for("This page is already tidy", now, 1.6);
             }
         }
-        if ui.checkbox(&mut self.lib.tidy_on_turn, "Tidy pages when turning").on_hover_text("A page you wrote on is tidied when you go to another page").changed() {
-            self.touch_local(now);
-        }
-        ui.separator();
-        head(ui, "Pen");
-        ui.checkbox(&mut self.pressure, "Pressure sensitivity");
-        if ui.checkbox(&mut self.lib.scribble_erase, "Scribble to erase").on_hover_text("Scratch back and forth over writing to erase it").changed() {
-            self.touch_local(now);
-        }
-        #[cfg(target_os = "android")]
-        {
-            let mut pen_only = self.lib.pen_only;
-            if ui.checkbox(&mut pen_only, "Pen only").changed() {
-                self.lib.pen_only = pen_only;
-                self.lib.pen_auto_done = true;
-                self.active = None;
-                self.pen_touch = None;
-                self.fingers.clear();
-                self.touch_local(now);
-            }
-            ui.small(if self.lib.pen_only {
-                "The pen writes; fingers scroll, zoom and tap buttons.\nA hand resting on the screen does nothing."
-            } else {
-                "Fingers write too."
-            });
-        }
         ui.separator();
         head(ui, "Notebook");
         if ui.button("Insert PDF pages…").clicked() {
@@ -3180,14 +3152,6 @@ impl PenNotesApp {
                 ui.close();
             }
         }
-        if self.sync.is_some() && ui.button("Google Drive sync…").clicked() {
-            self.open_sync();
-            ui.close();
-        }
-        if ui.button("Tour of the app").clicked() {
-            self.open_guide(now);
-            ui.close();
-        }
         if ui.button("Rename notebook…").clicked() {
             self.renaming = Some((self.lib.current, self.nb().name.clone()));
             ui.close();
@@ -3202,6 +3166,11 @@ impl PenNotesApp {
                 self.confirm = Some(Confirm::DeletePage(cur));
                 ui.close();
             }
+        }
+        ui.separator();
+        if ui.button("Settings\u{2026}").on_hover_text("Dark mode, e-ink screen, pen, scribble to erase, tidying").clicked() {
+            ui.close();
+            self.settings_open = true;
         }
     }
 
@@ -4377,6 +4346,7 @@ impl PenNotesApp {
             }
         }
         self.sync_window(ctx);
+        self.settings_window(ctx);
         if let Some(c) = self.confirm.take() {
             let (title, text) = match &c {
                 Confirm::DeleteFolder(id) => (

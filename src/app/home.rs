@@ -1,5 +1,5 @@
 //! The home screen's side menu: Home, Recent, and every folder as a tree that opens and closes,
-//! with light / dark mode and Google Drive sync at the bottom.
+//! with Settings, light / dark mode and Google Drive sync at the bottom; and the Settings window.
 
 use super::*;
 
@@ -58,6 +58,19 @@ fn draw_tour_icon(p: &Painter, r: Rect, c: Color32) {
     };
     sign(-3.5, false);
     sign(2.5, true);
+}
+
+/// A cog: Settings.
+fn draw_gear_icon(p: &Painter, r: Rect, c: Color32) {
+    let o = r.center();
+    let rad = r.width() * 0.3;
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::TAU / 8.0;
+        let d = vec2(a.cos(), a.sin());
+        p.line_segment([o + d * rad, o + d * r.width() * 0.46], egui::Stroke::new(2.6, c));
+    }
+    p.circle_filled(o, rad + 0.6, c);
+    p.circle_filled(o, rad * 0.45, Theme::of(c.r() > 128).bar);
 }
 
 fn draw_moon_icon(p: &Painter, r: Rect, c: Color32, bg: Color32, dark: bool) {
@@ -204,7 +217,7 @@ impl PenNotesApp {
         });
         ui.add_space(4.0);
 
-        let bottom_h = if self.sync.is_some() { 96.0 } else { 56.0 };
+        let bottom_h = if self.sync.is_some() { 130.0 } else { 90.0 };
         let tree_h = (ui.available_height() - bottom_h).max(60.0);
         egui::ScrollArea::vertical().id_salt("folder-tree").max_height(tree_h).auto_shrink([false, true]).show(ui, |ui| {
             let mut rows: Vec<(String, usize)> = Vec::new();
@@ -285,6 +298,9 @@ impl PenNotesApp {
                     self.open_sync();
                 }
             }
+            if nav_row(ui, 0, self.settings_open, None, "Settings", None, draw_gear_icon).0.clicked() {
+                self.settings_open = true;
+            }
             if nav_row(ui, 0, false, None, "Tour of the app", None, draw_tour_icon).0.clicked() {
                 self.open_guide(now);
             }
@@ -317,5 +333,95 @@ impl PenNotesApp {
         self.show_recent = false;
         self.touch_local(now);
         self.sync_dirty = true;
+    }
+
+    /// Settings for the whole app (every notebook): from the home screen, or Settings… in a
+    /// notebook's ••• menu.
+    pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let dim = dim_color(self.lib.dark_mode);
+        let mut keep = true;
+        let modal = egui::Modal::new(egui::Id::new("settings")).show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.heading("Settings");
+            let max_h = (ctx.content_rect().height() - 160.0).max(160.0);
+            egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                let head = |ui: &mut Ui, text: &str| {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(text).size(11.0).strong().color(dim));
+                };
+                head(ui, "SCREEN");
+                let mut dark = self.lib.dark_mode;
+                if ui.checkbox(&mut dark, "Dark mode").changed() {
+                    self.lib.dark_mode = dark;
+                    setup_style(ui.ctx(), dark);
+                    self.screen_changed = now;
+                    self.touch_local(now);
+                }
+                let mut eink = self.lib.eink;
+                if ui.checkbox(&mut eink, "E-ink screen").on_hover_text("No animations or shadows, crisp ink, and the screen redrawn only when something changes").changed() {
+                    self.lib.eink = eink;
+                    self.lib.eink_auto_done = true;
+                    crate::ink::set_eink(eink);
+                    setup_style(ui.ctx(), self.lib.dark_mode);
+                    self.touch_local(now);
+                }
+                #[cfg(target_os = "android")]
+                if self.lib.eink {
+                    ui.small("On a Boox, choose Fast or Ultrafast for Pen Notes\nin the E-Ink Center: the pen keeps up better.");
+                }
+                head(ui, "PEN");
+                ui.checkbox(&mut self.pressure, "Pressure sensitivity");
+                if ui.checkbox(&mut self.lib.scribble_erase, "Scribble to erase").on_hover_text("Scratch back and forth over writing to erase it").changed() {
+                    self.touch_local(now);
+                }
+                #[cfg(target_os = "android")]
+                {
+                    let mut pen_only = self.lib.pen_only;
+                    if ui.checkbox(&mut pen_only, "Pen only").changed() {
+                        self.lib.pen_only = pen_only;
+                        self.lib.pen_auto_done = true;
+                        self.active = None;
+                        self.pen_touch = None;
+                        self.fingers.clear();
+                        self.touch_local(now);
+                    }
+                    ui.small(if self.lib.pen_only {
+                        "The pen writes; fingers scroll, zoom and tap buttons.\nA hand resting on the screen does nothing."
+                    } else {
+                        "Fingers write too."
+                    });
+                }
+                head(ui, "PAGES");
+                if ui.checkbox(&mut self.lib.tidy_on_turn, "Tidy pages when turning").on_hover_text("A page you wrote on is tidied when you go to another page").changed() {
+                    self.touch_local(now);
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if self.sync.is_some() && ui.button("Google Drive sync\u{2026}").clicked() {
+                        keep = false;
+                        self.open_sync();
+                    }
+                    if ui.button("Tour of the app").clicked() {
+                        keep = false;
+                        self.open_guide(now);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                if ui.button("Done").clicked() {
+                    keep = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            keep = false;
+        }
+        self.settings_open = keep;
     }
 }
