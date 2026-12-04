@@ -4954,7 +4954,10 @@ impl eframe::App for PenNotesApp {
         self.paint_ripples(&ctx, now);
         self.free_unused_textures();
         self.sync_tick(&ctx, now);
-        self.save_if_needed(now, false);
+        // Leaving the app (another app, the home screen, the screen turned off): save at once. On
+        // Android the app may be closed while in the background without another frame.
+        let away = ctx.input(|i| i.viewport().focused == Some(false));
+        self.save_if_needed(now, away);
         if self.dirty {
             ctx.request_repaint_after(std::time::Duration::from_millis(1100));
         }
