@@ -17,6 +17,7 @@ for Pen Notes in the E-Ink Center. To see what the app found, run
 ## Building
 
     sh android/build-apk.sh        # makes dist/PenNotes.apk
+    sh android/emulator.sh         # opens it in the Android emulator (see the script for setup)
 
 Needs the Android SDK (`ANDROID_HOME`) with a platform and build-tools, NDK 27 (`ANDROID_NDK_ROOT`,
 found by itself under `$ANDROID_HOME/ndk`), a Java JDK (`JAVA_HOME`), Rust with
