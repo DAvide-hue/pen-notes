@@ -67,7 +67,6 @@ impl PenNotesApp {
         let start = chain.map(|c| c.2).unwrap_or(x);
         self.last_symbol = selection_bounds(&self.nb().pages[page], &sel).map(|b| (page, b, start));
         self.selection = Some(sel);
-        self.pop_selection(now);
         self.tool = Tool::Lasso;
         self.push_undo(page, before);
         self.touch(now);
@@ -120,7 +119,7 @@ impl PenNotesApp {
                     .fill(t.raised)
                     .stroke(egui::Stroke::new(1.0, t.line))
                     .corner_radius(14)
-                    .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 30 }) }))
+                    .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 100 } else { 26 }) }))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(232.0);

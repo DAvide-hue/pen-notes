@@ -345,10 +345,62 @@ pub fn point_in_polygon(p: Pos2, poly: &[Pos2]) -> bool {
     inside
 }
 
-/// A stroke is picked by the lasso when most of its points are inside.
+/// Is the stroke caught by the lasso? Any part of it will do: a point inside, or a piece of it
+/// crossing the lasso's line (the whole stroke is then selected).
 pub fn stroke_in_polygon(s: &Stroke, poly: &[Pos2]) -> bool {
-    let inside = s.points.iter().filter(|p| point_in_polygon(pos2(p.x, p.y), poly)).count();
-    inside * 2 > s.points.len()
+    if poly.len() < 3 || s.points.is_empty() {
+        return false;
+    }
+    let lasso = poly.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
+    if !s.bounds().intersects(lasso) {
+        return false;
+    }
+    if s.points.iter().any(|p| point_in_polygon(pos2(p.x, p.y), poly)) {
+        return true;
+    }
+    let n = poly.len();
+    s.points.windows(2).any(|w| {
+        let (p, q) = (pos2(w[0].x, w[0].y), pos2(w[1].x, w[1].y));
+        let seg = Rect::from_two_pos(p, q);
+        seg.intersects(lasso) && (0..n).any(|i| segments_cross(p, q, poly[i], poly[(i + 1) % n]))
+    })
+}
+
+/// Is any part of the box inside the lasso (or the lasso inside the box)?
+pub fn rect_in_polygon(r: Rect, poly: &[Pos2]) -> bool {
+    poly.len() >= 3 && (rect_crosses_polygon(r, poly) || poly.iter().any(|p| r.contains(*p)))
+}
+
+/// Does the lasso take in a corner of the box, or cross its edges? (Unlike [`rect_in_polygon`],
+/// a lasso drawn wholly inside the box doesn't count: that's a lasso around something on top
+/// of a picture.)
+pub fn rect_crosses_polygon(r: Rect, poly: &[Pos2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+    if corners.iter().any(|c| point_in_polygon(*c, poly)) {
+        return true;
+    }
+    let n = poly.len();
+    (0..4).any(|k| (0..n).any(|i| segments_cross(corners[k], corners[(k + 1) % 4], poly[i], poly[(i + 1) % n])))
+}
+
+/// Do the segments p–q and a–b cross?
+pub fn segments_cross(p: Pos2, q: Pos2, a: Pos2, b: Pos2) -> bool {
+    let side = |o: Pos2, x: Pos2, y: Pos2| (x - o).x * (y - o).y - (x - o).y * (y - o).x;
+    let (d1, d2) = (side(a, b, p), side(a, b, q));
+    let (d3, d4) = (side(p, q, a), side(p, q, b));
+    ((d1 > 0.0) != (d2 > 0.0)) && ((d3 > 0.0) != (d4 > 0.0)) && d1 != 0.0 && d2 != 0.0 && d3 != 0.0 && d4 != 0.0
+}
+
+/// How far `q` is from the stroke's line (0 on it; the ink's own width not counted).
+pub fn stroke_distance(s: &Stroke, q: Pos2) -> f32 {
+    match s.points.len() {
+        0 => f32::INFINITY,
+        1 => (pos2(s.points[0].x, s.points[0].y) - q).length(),
+        _ => s.points.windows(2).map(|w| dist_to_segment(q, pos2(w[0].x, w[0].y), pos2(w[1].x, w[1].y))).fold(f32::INFINITY, f32::min),
+    }
 }
 
 /// Dashed outline, for the lasso and the selection box.
@@ -377,5 +429,67 @@ pub fn dashed_polyline(painter: &Painter, pts: &[Pos2], closed: bool, stroke: eg
                 left = if draw { 5.0 } else { 4.0 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lasso_tests {
+    use super::*;
+
+    fn line(a: (f32, f32), b: (f32, f32)) -> Stroke {
+        let points = (0..=20).map(|k| {
+            let t = k as f32 / 20.0;
+            InkPoint { x: a.0 + (b.0 - a.0) * t, y: a.1 + (b.1 - a.1) * t, w: 1.0 }
+        }).collect();
+        Stroke { brush: Brush::Felt, color: [0, 0, 0, 255], width: 2.0, points }
+    }
+
+    fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Pos2> {
+        vec![pos2(x0, y0), pos2(x1, y0), pos2(x1, y1), pos2(x0, y1)]
+    }
+
+    #[test]
+    fn a_lasso_around_part_of_a_stroke_takes_all_of_it() {
+        let s = line((0.0, 50.0), (400.0, 50.0));
+        // Only the first tenth of the line is inside.
+        assert!(stroke_in_polygon(&s, &square(-10.0, 0.0, 40.0, 100.0)));
+        // The lasso crosses the line between two of its points (no point inside).
+        let two = Stroke { points: vec![InkPoint { x: 0.0, y: 50.0, w: 1.0 }, InkPoint { x: 400.0, y: 50.0, w: 1.0 }], ..s.clone() };
+        assert!(stroke_in_polygon(&two, &square(180.0, 0.0, 220.0, 100.0)));
+        // A lasso that misses it.
+        assert!(!stroke_in_polygon(&s, &square(0.0, 60.0, 400.0, 100.0)));
+        assert!(!stroke_in_polygon(&s, &square(500.0, 0.0, 600.0, 100.0)));
+    }
+
+    #[test]
+    fn a_lasso_over_part_of_a_picture_takes_it() {
+        let pic = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 100.0));
+        // Around one corner only.
+        assert!(rect_in_polygon(pic, &square(80.0, 80.0, 120.0, 120.0)));
+        // Across the middle, no corner inside.
+        assert!(rect_in_polygon(pic, &square(150.0, 50.0, 160.0, 300.0)));
+        // Inside it entirely.
+        assert!(rect_in_polygon(pic, &square(150.0, 120.0, 160.0, 130.0)));
+        // Next to it.
+        assert!(!rect_in_polygon(pic, &square(320.0, 100.0, 400.0, 200.0)));
+    }
+
+    #[test]
+    fn a_lasso_wholly_inside_a_picture_is_around_something_on_it() {
+        let pic = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 100.0));
+        // Inside it: it only "crosses" the picture when its edge or a corner is taken in.
+        assert!(!rect_crosses_polygon(pic, &square(150.0, 120.0, 160.0, 130.0)));
+        assert!(rect_crosses_polygon(pic, &square(80.0, 80.0, 120.0, 120.0)));
+        assert!(rect_crosses_polygon(pic, &square(150.0, 50.0, 160.0, 300.0)));
+        assert!(!rect_crosses_polygon(pic, &square(320.0, 100.0, 400.0, 200.0)));
+    }
+
+    #[test]
+    fn distance_to_a_stroke() {
+        let s = line((0.0, 0.0), (100.0, 0.0));
+        assert!(stroke_distance(&s, pos2(50.0, 3.0)) - 3.0 < 1e-4);
+        assert!((stroke_distance(&s, pos2(110.0, 0.0)) - 10.0).abs() < 1e-4);
+        assert!(segments_cross(pos2(0.0, 0.0), pos2(10.0, 10.0), pos2(0.0, 10.0), pos2(10.0, 0.0)));
+        assert!(!segments_cross(pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(0.0, 1.0), pos2(10.0, 1.0)));
     }
 }

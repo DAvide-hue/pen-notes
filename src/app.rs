@@ -13,13 +13,15 @@ mod colors;
 mod home;
 mod icons;
 mod motion;
-use motion::{anim, icon_button_ex, thickness_row};
+use motion::{icon_button_ex, shown, thickness_row};
 mod ink_cache;
 mod symbols;
 mod template_picker;
 mod text_cards;
 mod import_ui;
 mod guide;
+mod editing;
+use editing::{FingerDown, Grip};
 use template_picker::PickerMode;
 
 /// Pen Notes indigo.
@@ -33,7 +35,7 @@ const VIEW_MARGIN: f32 = 28.0;
 /// one small request when nothing changed.
 const SYNC_EVERY: f64 = 45.0;
 /// Page turn glide time (seconds).
-const PAGE_TURN_TIME: f64 = 0.35;
+const PAGE_TURN_TIME: f64 = 0.25;
 const MAX_UNDO: usize = 200;
 /// How long the "pen found" message stays.
 const PEN_BANNER_SECS: f64 = 5.0;
@@ -86,11 +88,11 @@ struct Snap {
 
 /// How long the pen must stay still, and how long the sketch takes to settle into the shape.
 const HOLD_TO_SNAP: f64 = 0.45;
-const SNAP_MORPH: f64 = 0.2;
+const SNAP_MORPH: f64 = 0.12;
 /// How long scribbled-out ink takes to fade away.
-const SCRIBBLE_FADE: f64 = 0.35;
+const SCRIBBLE_FADE: f64 = 0.2;
 /// How long the ink of a page being tidied takes to glide into place.
-const TIDY_GLIDE: f64 = 0.45;
+const TIDY_GLIDE: f64 = 0.25;
 
 /// The smoothed line trails the pen a little: carry it on to where the pen is, so the ink ends
 /// right under the pen's tip, not short of it.
@@ -114,11 +116,15 @@ enum Active {
     Ruler { page: usize, start: Pos2, end: Pos2 },
     Erase { page: usize, last: Pos2, before: Page },
     Lasso { page: usize, start: Pos2, pts: Vec<Pos2> },
-    Move { page: usize, last: Pos2, before: Page },
-    /// Pulling the corner of the selection: the page before, the selection's box and its ink and
-    /// pictures as they were, so the new size is always worked out from the start.
-    Resize { page: usize, before: Page, bounds: Rect, strokes: Vec<(usize, Stroke)>, pictures: Vec<(usize, Picture)> },
-    Pan,
+    /// Dragging the selection. `start` and `at`: where (page points) and when it was pressed;
+    /// `moved`: it went further than a tap does (a tap picks one thing out of the selection).
+    Move { page: usize, last: Pos2, before: Page, start: Pos2, at: f64, moved: bool },
+    /// Pulling a handle of the selection: the page before, the box the handle belongs to and the
+    /// ink and pictures as they were, so the new shape is always worked out from the start.
+    Reshape { page: usize, before: Page, grip: Grip, bounds: Rect, strokes: Vec<(usize, Stroke)>, pictures: Vec<(usize, Picture)> },
+    /// Scrolling with the hand tool. `from`/`at`: where (screen) and when it was pressed; a tap
+    /// that doesn't move selects what's there.
+    Pan { from: Pos2, at: f64, moved: bool },
 }
 
 #[derive(Clone, Default)]
@@ -190,9 +196,20 @@ pub struct PenNotesApp {
     /// The page area, pages side by side and filter of the last frame, to keep the place when
     /// one of them changes.
     place: Option<(Rect, usize, bool)>,
-    /// Fingers on the screen in "pen only" mode: where and when each one came down (a tap on a
-    /// page's ribbon flags it).
-    finger_down: HashMap<u64, (Pos2, f64, bool)>,
+    /// Fingers on the screen in "pen only" mode: where and when each one came down (a tap selects,
+    /// touching and holding opens the menu, a tap on a page's ribbon flags it).
+    finger_down: HashMap<u64, FingerDown>,
+    /// The finger moving or reshaping the selection (it doesn't scroll).
+    finger_edit: Option<u64>,
+    /// Where the page was touched and held with nothing there (page, page points): the Paste /
+    /// Select all menu shows there.
+    paste_menu: Option<(usize, Pos2)>,
+    /// Where the menus next to the selection are on screen (the pen doesn't write there).
+    menu_rects: Vec<Rect>,
+    /// Which touch drives the pointer (buttons, menus): the pen always can, even with a hand on
+    /// the screen. Only Android tells the pen and fingers apart.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    touch_pointer: crate::touch_pointer::TouchPointer,
     /// The ink of the pages in view, kept as triangles from one frame to the next.
     ink_cache: ink_cache::InkCache,
     /// When the e-ink screen was last given a clean refresh.
@@ -217,11 +234,11 @@ pub struct PenNotesApp {
     fingers: HashMap<u64, Pos2>,
     pen_hint_shown: bool,
     selection: Option<Selection>,
-    /// Ink copied with Copy or Cut (page coordinates), how many times it was pasted, and a
-    /// Paste asked for from the toolbar.
+    /// Ink copied with Copy or Cut (page coordinates), and how many times it was pasted.
     ink_clipboard: Option<(Vec<Stroke>, Vec<Picture>)>,
     paste_count: f32,
-    paste_request: bool,
+    /// The page that ink was copied from (Ctrl/Cmd+V pastes it back there while it's in view).
+    clip_page: Option<usize>,
     laser: Vec<(usize, Pos2, f64)>,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
@@ -310,21 +327,14 @@ pub struct PenNotesApp {
     symbols_rect: Option<Rect>,
     /// The colour palette popover, while open (the pen must not draw under it).
     colors_rect: Option<Rect>,
-    /// Things just created, glowing for a moment; taps on buttons, rippling.
-    pops: Vec<motion::Pop>,
     /// Ink just scribbled out, fading away (page, strokes, when).
     fades: Vec<(usize, Vec<Stroke>, f64)>,
     /// Pages written on (notebook id, page) since they were last tidied or left.
     edited: Vec<(String, usize)>,
     /// A page just tidied: its ink glides from where it was (notebook id, page, before, when).
     tidy_anim: Option<(String, usize, Page, f64)>,
-    ripples: Vec<(Pos2, f64)>,
-    /// Which screen was shown last frame (true: a notebook), and when it changed.
+    /// Which screen was shown last frame (true: a notebook).
     screen_was: Option<bool>,
-    screen_changed: f64,
-    /// The tool the toolbar showed last frame, and when the tool changed (options fade in).
-    bar_tool: Tool,
-    tool_switched: f64,
     /// Screenshot test: open the colour palette.
     test_palette: bool,
     /// Screenshot test: a pretend pen is still pressed down.
@@ -359,6 +369,10 @@ impl PenNotesApp {
             cols_now: 0,
             place: None,
             finger_down: HashMap::new(),
+            finger_edit: None,
+            paste_menu: None,
+            menu_rects: Vec::new(),
+            touch_pointer: Default::default(),
             ink_cache: Default::default(),
             eink_refreshed: f64::MIN,
             tool: Tool::Pen,
@@ -380,7 +394,7 @@ impl PenNotesApp {
             selection: None,
             ink_clipboard: None,
             paste_count: 0.0,
-            paste_request: false,
+            clip_page: None,
             laser: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -438,15 +452,10 @@ impl PenNotesApp {
             colors_rect: None,
             test_palette: false,
             test_holding: false,
-            bar_tool: Tool::Pen,
-            tool_switched: -1.0,
-            pops: Vec::new(),
             fades: Vec::new(),
             edited: Vec::new(),
             tidy_anim: None,
-            ripples: Vec::new(),
             screen_was: None,
-            screen_changed: -1.0,
             color_before: None,
             last_symbol: None,
             last_press: (-10.0, Pos2::ZERO),
@@ -1359,11 +1368,6 @@ impl PenNotesApp {
         stroke.points = shape.iter().map(|q| InkPoint { x: q.x, y: q.y, w: 1.0 }).collect();
         let pull = crate::shapes::Pull::new(kind, shape, *still_at);
         *snap = Some(Box::new(Snap { from, to, at: now, pull, kind, size: None, pulled: false }));
-        let (page, b) = match &self.active {
-            Some(Active::Ink { page, stroke, .. }) => (*page, stroke.bounds()),
-            _ => return,
-        };
-        self.pop(page, b, now);
         ctx.request_repaint();
         self.show_toast_for(kind.name(), now, 1.2);
     }
@@ -1417,10 +1421,13 @@ impl PenNotesApp {
             self.fling = 0.0;
         }
 
-        // Zoom (pinch / ctrl + scroll), keeping the point under the pointer still.
-        if (zoom_delta - 1.0).abs() > 1e-4 && over_canvas && !covered && !(self.lib.pen_only && self.pen_touch.is_some()) {
+        // Zoom (pinch / ctrl + scroll), keeping the point between the fingers (or under the
+        // pointer) still. In "pen only" mode fingers don't move the pointer: the pinch's middle.
+        let zoom_at = multi.as_ref().map(|m| m.center_pos).or(ptr).filter(|p| !crate::touch_pointer::is_away(*p));
+        let zoom_here = zoom_at.is_some_and(|p| view.contains(p));
+        if (zoom_delta - 1.0).abs() > 1e-4 && zoom_here && !covered && !(self.lib.pen_only && (self.pen_touch.is_some() || self.finger_edit.is_some())) {
             self.zoom = (self.zoom * zoom_delta).clamp(0.5, 4.0);
-            if let Some(p) = ptr {
+            if let Some(p) = zoom_at {
                 let new_scale = self.scale_for(view);
                 self.scroll_y += (p.y - view.top() - VIEW_MARGIN) * (1.0 / scale - 1.0 / new_scale);
                 self.scroll_x += (p.x - view.center().x) * (1.0 / scale - 1.0 / new_scale);
@@ -1440,7 +1447,7 @@ impl PenNotesApp {
             self.show_toast_for("Pen found: from now on only the pen writes, and fingers scroll.", now, PEN_BANNER_SECS);
         }
         let pen_only = self.lib.pen_only && cfg!(target_os = "android");
-        if pen_only && !covered {
+        if pen_only {
             self.pen_only_input(&ctx, view, now, dt, scale);
         }
 
@@ -1467,21 +1474,35 @@ impl PenNotesApp {
         }
 
         // Typing in a text box: a press anywhere else on the page ends it, and does nothing else.
+        let ptr = ptr.filter(|p| !crate::touch_pointer::is_away(*p));
         if covered {
             // A press that closes a menu does only that.
         } else if pressed && resp.hovered() && self.text_editor.is_some() && !pen_only {
             self.finish_text(now, false);
-        } else if pressed && resp.hovered() && !two_fingers && self.active.is_none() && !pen_only {
+        } else if pressed && resp.hovered() && !two_fingers && !pen_only {
             if let Some(p) = ptr {
-                self.last_pointer = Some(p);
-                self.begin(p, view, now);
+                // A new press while something is still going on (its release was lost, or the
+                // pen took over from a hand on the screen): that ends first.
+                if self.active.is_some() && !self.test_holding {
+                    self.finish(now);
+                }
+                if self.active.is_none() {
+                    self.last_pointer = Some(p);
+                    self.begin(p, view, now);
+                }
+            }
+        }
+        // A right click: the menu for what's there (or to paste), as touching and holding does.
+        if resp.secondary_clicked() && !covered && self.active.is_none() {
+            if let Some(p) = ptr {
+                self.long_press(view, p);
             }
         }
 
         // Pointer moves while pressed: every position reported this frame, not only the last one
         // (a pen reports more often than the screen is drawn), each at its own moment.
         if down && !two_fingers && self.active.is_some() && !pen_only {
-            let mut moves: Vec<Pos2> = ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect());
+            let mut moves: Vec<Pos2> = ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).filter(|p| !crate::touch_pointer::is_away(*p)).collect());
             if moves.is_empty() {
                 moves.extend(ptr);
             }
@@ -1515,7 +1536,7 @@ impl PenNotesApp {
         // Inertia after a hand / touch fling, and page glides. On an e-ink screen neither: the
         // page stops where the finger leaves it, and a page turn jumps straight to the page (then
         // the screen gets one clean refresh, as an e-reader's does).
-        let panning = matches!(self.active, Some(Active::Pan));
+        let panning = matches!(self.active, Some(Active::Pan { .. }));
         let eink = self.lib.eink;
         if !panning && !two_fingers && self.fingers.is_empty() {
             if self.fling.abs() > 5.0 && !eink {
@@ -1569,9 +1590,19 @@ impl PenNotesApp {
                     i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
                     i.key_pressed(Key::Escape),
                     i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Z),
-                    i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::Z),
+                    // Cmd+Shift+Z, and Ctrl+Y as on Windows and Linux.
+                    i.modifiers.command && (i.modifiers.shift && i.key_pressed(Key::Z) || i.key_pressed(Key::Y)),
                 )
             });
+            // Cmd/Ctrl+A selects everything on the page in view, Cmd/Ctrl+D duplicates.
+            let (all, dup) = ctx.input(|i| (i.modifiers.command && i.key_pressed(Key::A), i.modifiers.command && i.key_pressed(Key::D)));
+            if all && !ctx.egui_wants_keyboard_input() {
+                let page = self.current_page(view);
+                self.select_all(page);
+            }
+            if dup && !ctx.egui_wants_keyboard_input() {
+                self.duplicate_selection(now);
+            }
             let cur = self.current_page(view);
             if next {
                 let to = self.page_rows_away(cur, 1);
@@ -1586,6 +1617,7 @@ impl PenNotesApp {
             }
             if esc {
                 self.selection = None;
+                self.paste_menu = None;
             }
             // One-key tool shortcuts, when no text field is being typed in.
             if !ctx.egui_wants_keyboard_input() {
@@ -1631,11 +1663,6 @@ impl PenNotesApp {
                 }
             }
         }
-        if self.paste_request {
-            self.paste_request = false;
-            self.paste_ink(view, now);
-        }
-
         self.check_hold(&ctx, now);
 
         // Cursor.
@@ -1656,6 +1683,10 @@ impl PenNotesApp {
         }
     }
 
+    /// "Pen only": the pen writes, fingers scroll, select and move things. Touches are read one by
+    /// one, so a hand resting on the screen neither writes nor stops the pen. Every move and lift
+    /// is read, even over a menu (a lost lift kept the next tap of the pen from writing): only
+    /// where a touch comes down decides what it does.
     fn pen_only_input(&mut self, ctx: &egui::Context, view: Rect, now: f64, dt: f32, scale: f32) {
         let touches: Vec<(u64, egui::TouchPhase, Pos2, Option<f32>)> = ctx.input(|i| {
             i.events
@@ -1673,14 +1704,27 @@ impl PenNotesApp {
             if !touch_is_finger(id) {
                 match phase {
                     egui::TouchPhase::Start => {
-                        if self.text_editor.is_some() && view.contains(pos) && !self.overlay_blocks(pos) {
-                            // The pen anywhere else on the page ends the typing.
-                            self.finish_text(now, false);
-                        } else if self.active.is_none() && view.contains(pos) && !self.overlay_blocks(pos) {
-                            self.pen_touch = Some(id);
-                            self.last_pointer = Some(pos);
-                            self.begin(pos, view, now);
+                        // A new touch of the pen: whatever was going on ends first (the last
+                        // lift may have been lost; a finger dragging the selection lets go).
+                        if self.active.is_some() {
+                            self.finish(now);
                         }
+                        self.finger_edit = None;
+                        self.pen_touch = Some(id);
+                        if self.blocked_at(ctx, view, pos) {
+                            // A button, menu or dialog: the pointer takes it (see touch_pointer).
+                            continue;
+                        }
+                        if self.text_editor.is_some() {
+                            // The pen anywhere else on the page ends the typing; with the text
+                            // tool that's all it does.
+                            self.finish_text(now, false);
+                            if self.tool == Tool::Text {
+                                continue;
+                            }
+                        }
+                        self.last_pointer = Some(pos);
+                        self.begin(pos, view, now);
                     }
                     egui::TouchPhase::Move => {
                         if self.pen_touch == Some(id) && self.active.is_some() {
@@ -1704,45 +1748,65 @@ impl PenNotesApp {
                 }
                 continue;
             }
-            // A finger tap (no scrolling) on a page's ribbon flags it.
+            // A finger.
             match phase {
                 egui::TouchPhase::Start => {
-                    self.finger_down.insert(id, (pos, now, false));
+                    if self.blocked_at(ctx, view, pos) {
+                        continue;
+                    }
+                    let first = self.finger_down.is_empty() && self.fingers.is_empty();
+                    if !first {
+                        // Two fingers: scrolling or zooming, not a tap or a hold.
+                        for d in self.finger_down.values_mut() {
+                            d.moved = true;
+                        }
+                    }
+                    self.finger_down.insert(id, FingerDown { at: pos, t: now, moved: !first, held: false });
+                    // One finger on the selection (a handle, or inside it) reshapes or moves it.
+                    if first && self.pen_touch.is_none() && self.active.is_none() && self.grab_selection(pos, view, true, now) {
+                        self.finger_edit = Some(id);
+                        self.last_pointer = Some(pos);
+                        continue;
+                    }
+                    self.fingers.insert(id, pos);
+                    if !pen_ever_seen() && !self.pen_hint_shown && self.tool != Tool::Hand {
+                        self.pen_hint_shown = true;
+                        self.show_toast("Only the pen writes: fingers scroll, and a tap selects. To write with a finger, turn off \"Pen only\" in Settings.", now);
+                    }
                 }
                 egui::TouchPhase::Move => {
                     if let Some(d) = self.finger_down.get_mut(&id) {
-                        d.2 |= (pos - d.0).length() > 12.0;
+                        d.moved |= (pos - d.at).length() > editing::TAP_SLOP;
                     }
-                }
-                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
-                    if let Some((start, t, moved)) = self.finger_down.remove(&id) {
-                        if phase == egui::TouchPhase::End && !moved && now - t < 0.6 && self.pen_touch.is_none() {
-                            if let Some(page) = self.ribbon_at(view, start) {
-                                self.toggle_flag(page, now);
-                            }
+                    if self.finger_edit == Some(id) {
+                        if self.active.is_some() {
+                            self.drag_to(pos, view, now, dt, None);
                         }
-                    }
-                }
-            }
-            match phase {
-                egui::TouchPhase::Start => {
-                    if view.contains(pos) {
-                        self.fingers.insert(id, pos);
-                        if !pen_ever_seen() && !self.pen_hint_shown && self.tool != Tool::Hand {
-                            self.pen_hint_shown = true;
-                            self.show_toast("Only the pen writes, so fingers scroll. To write with a finger, turn off \"Pen only\" in Settings.", now);
-                        }
-                    }
-                }
-                egui::TouchPhase::Move => {
-                    if let Some(last) = self.fingers.get_mut(&id) {
+                    } else if let Some(last) = self.fingers.get_mut(&id) {
                         // One finger scrolls; with two, they move the page together (half each).
                         pan += pos - *last;
                         *last = pos;
                     }
                 }
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    let down = self.finger_down.remove(&id);
                     self.fingers.remove(&id);
+                    if self.finger_edit == Some(id) {
+                        self.finger_edit = None;
+                        if self.active.is_some() {
+                            self.finish(now);
+                        }
+                        continue;
+                    }
+                    let Some(d) = down else { continue };
+                    if phase == egui::TouchPhase::End && !d.moved && !d.held && now - d.t < editing::LONG_PRESS && self.pen_touch.is_none() {
+                        // A tap: on a page's ribbon it flags the page, elsewhere it selects
+                        // what's there (or nothing).
+                        match self.ribbon_at(view, d.at) {
+                            Some(page) => self.toggle_flag(page, now),
+                            None => self.tap_at(view, d.at),
+                        }
+                    }
                 }
             }
         }
@@ -1753,10 +1817,43 @@ impl PenNotesApp {
             self.scroll_x -= pan.x / scale;
             self.fling = -pan.y / scale / dt.max(1e-3);
             self.glide = None;
+            self.paste_menu = None;
         }
-        if self.fingers.is_empty() && self.pen_touch.is_none() && matches!(self.active, Some(Active::Pan)) {
+        // One finger held still: what's there gets selected and follows the finger, as on a
+        // tablet; on an empty spot, a menu to paste or select everything.
+        if self.pen_touch.is_none() && self.finger_edit.is_none() && self.active.is_none() && self.finger_down.len() == 1 {
+            if let Some((&id, d)) = self.finger_down.iter().next().filter(|(_, d)| !d.moved && !d.held) {
+                let left = editing::LONG_PRESS - (now - d.t);
+                let at = d.at;
+                if left <= 0.0 {
+                    if let Some(d) = self.finger_down.get_mut(&id) {
+                        d.held = true;
+                    }
+                    self.long_press(view, at);
+                    if self.selection.is_some() && self.grab_selection(at, view, true, now) {
+                        self.finger_edit = Some(id);
+                        self.fingers.remove(&id);
+                        self.last_pointer = Some(at);
+                        // Lifting it now is not a tap on the selection.
+                        if let Some(Active::Move { moved, .. }) = self.active.as_mut() {
+                            *moved = true;
+                        }
+                    }
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.max(0.01)));
+                }
+            }
+        }
+        if self.fingers.is_empty() && self.pen_touch.is_none() && matches!(self.active, Some(Active::Pan { .. })) {
             self.active = None;
         }
+    }
+
+    /// Where a touch coming down must leave the page alone: off the pages, a menu or dialog open,
+    /// or a button, menu or text box right there.
+    fn blocked_at(&self, ctx: &egui::Context, view: Rect, p: Pos2) -> bool {
+        !view.contains(p) || self.overlay_blocks(p) || ui_open(ctx) || ui_at(ctx, p)
     }
 
     /// A dialog is open, or `pos` is on the symbols list: the pen shouldn't write on the page.
@@ -1773,17 +1870,24 @@ impl PenNotesApp {
             || self.confirm.is_some()
             || self.symbols_rect.is_some_and(|r| r.contains(pos))
             || self.colors_rect.is_some_and(|r| r.contains(pos))
+            || self.menu_rects.iter().any(|r| r.contains(pos))
     }
 
     fn begin(&mut self, p: Pos2, view: Rect, now: f64) {
         let tool = self.tool;
+        self.paste_menu = None;
         // The bookmark ribbon at the top of a page flags it, whatever the tool.
         if let Some(page) = self.ribbon_at(view, p) {
             self.toggle_flag(page, now);
             return;
         }
+        // The selection's handles reshape it, whatever the tool; with the lasso or the hand,
+        // pressing inside it moves it.
+        if tool != Tool::Laser && self.grab_selection(p, view, false, now) {
+            return;
+        }
         if tool == Tool::Hand {
-            self.active = Some(Active::Pan);
+            self.active = Some(Active::Pan { from: p, at: now, moved: false });
             self.glide = None;
             self.fling = 0.0;
             return;
@@ -1834,37 +1938,16 @@ impl PenNotesApp {
                         return;
                     }
                 }
-                if let Some(sel) = self.selection.clone() {
-                    if sel.page == page {
-                        let pg = &self.nb().pages[page];
-                        // The handle at the bottom-right corner resizes the selection.
-                        if let Some(b) = selection_bounds(pg, &sel) {
-                            let handle = xf.rect_to_screen(b.expand(4.0)).right_bottom();
-                            if (handle - p).length() < 16.0 {
-                                let before = pg.clone();
-                                let strokes = sel.strokes.iter().filter_map(|&i| pg.strokes.get(i).map(|s| (i, s.clone()))).collect();
-                                let pictures = sel.pictures.iter().filter_map(|&i| pg.pictures.get(i).map(|s| (i, s.clone()))).collect();
-                                self.active = Some(Active::Resize { page, before, bounds: b, strokes, pictures });
-                                return;
-                            }
-                        }
-                        if let Some(b) = selection_bounds(pg, &sel) {
-                            if b.expand(6.0).contains(q) {
-                                let before = pg.clone();
-                                self.active = Some(Active::Move { page, last: q, before });
-                                return;
-                            }
-                        }
-                    }
-                }
-                // Pressing on a picture selects it directly.
+                // Pressing on a picture selects it and drags it at once.
                 let pg = &self.nb().pages[page];
                 if let Some(i) = pg.pictures.iter().rposition(|pic| pic.rect().contains(q)) {
                     let before = pg.clone();
                     self.selection = Some(Selection { page, strokes: vec![], pictures: vec![i] });
-                    self.active = Some(Active::Move { page, last: q, before });
+                    self.active = Some(Active::Move { page, last: q, before, start: q, at: now, moved: true });
                     return;
                 }
+                // Anything else draws a lasso (a tap, a lasso too small to hold anything, picks
+                // what's under it).
                 self.selection = None;
                 self.active = Some(Active::Lasso { page, start: q, pts: vec![q] });
             }
@@ -1905,11 +1988,13 @@ impl PenNotesApp {
         };
         let mut erase_seg: Option<(usize, Pos2, Pos2)> = None;
         let mut move_by: Option<(usize, Vec2)> = None;
-        let mut resize_to: Option<(usize, Pos2)> = None;
+        let mut reshape_to: Option<(usize, Pos2)> = None;
         let mut first_pull: Option<usize> = None;
         let Some(active) = self.active.as_mut() else { return };
         match active {
-            Active::Pan => {}
+            Active::Pan { from, moved, .. } => {
+                *moved |= (p - *from).length() > editing::TAP_SLOP;
+            }
             Active::Ink { page, stroke, last, pen, last_t, smooth_w, still_t, still_at, tried, snap } => {
                 let xf = xf_of(*page);
                 let q = xf.to_page(p);
@@ -1992,18 +2077,22 @@ impl PenNotesApp {
                     }
                 }
             }
-            Active::Move { page, last, .. } => {
-                let q = xf_of(*page).to_page(p);
-                move_by = Some((*page, q - *last));
-                *last = q;
+            Active::Move { page, last, start, moved, .. } => {
+                // Nothing moves until it's clearly a drag (a tap doesn't nudge it).
+                let xf = xf_of(*page);
+                let q = xf.to_page(p);
+                *moved |= (q - *start).length() * xf.scale > editing::TAP_SLOP;
+                if *moved {
+                    move_by = Some((*page, q - *last));
+                    *last = q;
+                }
             }
-            Active::Resize { page, .. } => {
-                resize_to = Some((*page, xf_of(*page).to_page(p)));
+            Active::Reshape { page, .. } => {
+                reshape_to = Some((*page, xf_of(*page).to_page(p)));
             }
         }
-        if let Some(page) = first_pull {
+        if first_pull.is_some() {
             // The shape's name and size now show next to the pen instead.
-            self.pops.retain(|p| p.page != page);
             self.toast = None;
         }
         if let Some((page, a, b)) = erase_seg {
@@ -2026,10 +2115,10 @@ impl PenNotesApp {
                 }
             }
         }
-        if let Some((page, q)) = resize_to {
-            self.resize_selection(page, q);
+        if let Some((page, q)) = reshape_to {
+            self.reshape_selection(page, q);
         }
-        if let Some(Active::Pan) = self.active {
+        if let Some(Active::Pan { .. }) = self.active {
             let scale = self.scale_for(view);
             self.scroll_y -= delta.y / scale;
             self.scroll_x -= delta.x / scale;
@@ -2043,7 +2132,13 @@ impl PenNotesApp {
         let Some(active) = self.active.take() else { return };
         self.last_pointer = None;
         match active {
-            Active::Pan => {
+            Active::Pan { from, at, moved } => {
+                if !moved && now - at < editing::LONG_PRESS {
+                    // A tap with the hand selects what's there.
+                    self.fling = 0.0;
+                    self.tap_at(self.last_view, from);
+                    return;
+                }
                 // Let it glide; if slow and close to a page edge, settle on it.
                 if self.fling.abs() < 200.0 {
                     let stride = self.stride();
@@ -2093,74 +2188,51 @@ impl PenNotesApp {
                     self.touch(now);
                 }
             }
-            Active::Lasso { page, pts, .. } => {
-                if pts.len() >= 3 {
-                    let pg = &self.nb().pages[page];
-                    let strokes: Vec<usize> = (0..pg.strokes.len()).filter(|&i| stroke_in_polygon(&pg.strokes[i], &pts)).collect();
-                    let pictures: Vec<usize> = (0..pg.pictures.len()).filter(|&i| point_in_polygon(pg.pictures[i].rect().center(), &pts)).collect();
-                    if !strokes.is_empty() || !pictures.is_empty() {
-                        self.selection = Some(Selection { page, strokes, pictures });
-                    }
+            Active::Lasso { page, start, pts } => {
+                let view = self.last_view;
+                let xf = self.page_xf(view, page);
+                let size = crate::shapes::bounds(&pts).size() * xf.scale;
+                if pts.len() < 3 || size.x.max(size.y) < 10.0 {
+                    // A tap, not a loop: pick what's under it.
+                    self.tap_at(view, xf.to_screen(start.x, start.y));
+                    return;
+                }
+                // Anything the lasso touches is taken whole: ink with any part inside or
+                // crossing it, pictures it overlaps. A lasso drawn inside a picture with nothing
+                // else in it takes the picture.
+                let pg = &self.nb().pages[page];
+                let strokes: Vec<usize> = (0..pg.strokes.len()).filter(|&i| stroke_in_polygon(&pg.strokes[i], &pts)).collect();
+                let mut pictures: Vec<usize> = (0..pg.pictures.len()).filter(|&i| rect_crosses_polygon(pg.pictures[i].rect(), &pts)).collect();
+                if strokes.is_empty() && pictures.is_empty() {
+                    pictures = (0..pg.pictures.len()).filter(|&i| rect_in_polygon(pg.pictures[i].rect(), &pts)).collect();
+                }
+                if !strokes.is_empty() || !pictures.is_empty() {
+                    self.selection = Some(Selection { page, strokes, pictures });
                 }
             }
-            Active::Move { page, before, .. } => {
+            Active::Move { page, before, start, at, moved, .. } => {
+                if !moved {
+                    // A tap on the selection: pick out the one thing under it (the next one
+                    // down when it's already picked); on an empty spot inside it, nothing changes.
+                    if now - at < editing::LONG_PRESS {
+                        let view = self.last_view;
+                        let xf = self.page_xf(view, page);
+                        if !self.things_at(page, start, 12.0 / xf.scale.max(0.1)).is_empty() {
+                            self.tap_select(page, start, xf.scale);
+                        }
+                    }
+                    return;
+                }
                 if !self.move_selection_to_other_page(page, &before, now) && self.nb().pages[page] != before {
                     self.push_undo(page, before);
                     self.touch(now);
                 }
             }
-            Active::Resize { page, before, .. } => {
+            Active::Reshape { page, before, .. } => {
                 if self.nb().pages[page] != before {
                     self.push_undo(page, before);
                     self.touch(now);
                 }
-            }
-        }
-    }
-
-    /// Pulling the selection's corner to `q`: one picture keeps its shape, one chart can be any
-    /// shape, anything else grows or shrinks evenly (ink gets thicker or thinner with it).
-    fn resize_selection(&mut self, page: usize, q: Pos2) {
-        let Some(Active::Resize { bounds, strokes, pictures, .. }) = &self.active else { return };
-        let (b, strokes, pictures) = (*bounds, strokes.clone(), pictures.clone());
-        let q = q - vec2(4.0, 4.0);
-        let pg = &mut self.nb_mut().pages[page];
-        if strokes.is_empty() && pictures.len() == 1 {
-            let (i, p0) = &pictures[0];
-            if let Some(pc) = pg.pictures.get_mut(*i) {
-                if p0.diagram.is_some() {
-                    pc.w = (q.x - p0.x).clamp(120.0, PAGE_W * 1.5);
-                    pc.h = (q.y - p0.y).clamp(90.0, PAGE_H * 1.5);
-                } else if let Some(card) = p0.text.as_deref() {
-                    // Text boxes get wider or narrower; their height follows the text.
-                    pc.w = (q.x - p0.x).clamp(60.0, PAGE_W * 1.5);
-                    pc.h = crate::text::height(card, pc.w);
-                } else {
-                    let aspect = p0.h / p0.w.max(1e-3);
-                    pc.w = (q.x - p0.x).max(20.0);
-                    pc.h = pc.w * aspect;
-                }
-            }
-            return;
-        }
-        let d = b.size();
-        let v = q - b.min;
-        let k = ((v.x * d.x + v.y * d.y) / (d.x * d.x + d.y * d.y).max(1e-6)).clamp(0.05, 20.0);
-        for (i, s0) in &strokes {
-            if let Some(s) = pg.strokes.get_mut(*i) {
-                for (p, p0) in s.points.iter_mut().zip(&s0.points) {
-                    p.x = b.min.x + (p0.x - b.min.x) * k;
-                    p.y = b.min.y + (p0.y - b.min.y) * k;
-                }
-                s.width = s0.width * k;
-            }
-        }
-        for (i, p0) in &pictures {
-            if let Some(pc) = pg.pictures.get_mut(*i) {
-                pc.x = b.min.x + (p0.x - b.min.x) * k;
-                pc.y = b.min.y + (p0.y - b.min.y) * k;
-                pc.w = p0.w * k;
-                pc.h = p0.h * k;
             }
         }
     }
@@ -2268,7 +2340,7 @@ impl PenNotesApp {
     /// a short note so pasting it back here is recognised.
     fn copy_selection(&mut self, ctx: &egui::Context, cut: bool, now: f64) {
         let Some(sel) = self.selection.clone() else {
-            self.show_toast("Select something with the lasso first, then copy it.", now);
+            self.show_toast("Select something first (tap it, or circle it with the lasso), then copy it.", now);
             return;
         };
         let pg = &self.nb().pages[sel.page];
@@ -2289,46 +2361,73 @@ impl PenNotesApp {
             ctx.copy_text(INK_CLIPBOARD_NOTE.to_owned());
         }
         self.ink_clipboard = Some((strokes, pictures));
+        self.clip_page = Some(sel.page);
         self.paste_count = 0.0;
         if cut {
             self.delete_selection(now);
-            self.show_toast("Cut. Press Cmd+V to paste.", now);
-        } else {
-            self.show_toast("Copied. Press Cmd+V to paste.", now);
         }
+        let done = if cut { "Cut" } else { "Copied" };
+        self.show_toast(format!("{done}. {}", PASTE_HINT), now);
     }
 
-    /// Paste the copied ink onto the page in view, a little lower each time.
+    /// Paste the copied ink with the keyboard, a little lower each time: on the page it was
+    /// copied from while that page is in view (with two pages side by side, the right one too),
+    /// else on the page in view.
     fn paste_ink(&mut self, view: Rect, now: f64) {
+        let n = self.nb().pages.len();
+        let page = self.clip_page.filter(|&p| p < n && self.page_xf(view, p).page_rect().intersects(view)).unwrap_or_else(|| self.current_page(view).min(n - 1));
+        self.paste_ink_at(page, None, now);
+    }
+
+    /// Paste the copied ink on `page`: centred on `at` (page points: where the page was touched
+    /// and held), or else where it was copied from, a little lower each time.
+    fn paste_ink_at(&mut self, page: usize, at: Option<Pos2>, now: f64) {
         let Some((strokes, pictures)) = self.ink_clipboard.clone() else {
-            self.show_toast("Nothing to paste yet: copy something with the lasso first.", now);
+            self.show_toast("Nothing to paste yet: select something and copy it first.", now);
             return;
         };
-        self.paste_count += 1.0;
-        let d = PASTE_OFFSET * self.paste_count;
-        let page = self.current_page(view).min(self.nb().pages.len() - 1);
+        if page >= self.nb().pages.len() {
+            return;
+        }
+        let shift = match at {
+            Some(q) => {
+                let b = strokes.iter().map(|s| s.bounds()).chain(pictures.iter().map(|p| p.rect())).fold(Rect::NOTHING, |a, b| a.union(b));
+                if b.is_finite() && b.width() >= 0.0 { q - b.center() } else { Vec2::ZERO }
+            }
+            None => {
+                self.paste_count += 1.0;
+                Vec2::splat(PASTE_OFFSET * self.paste_count)
+            }
+        };
         let before = self.nb().pages[page].clone();
         let pg = &mut self.nb_mut().pages[page];
         let mut sel = Selection { page, ..Default::default() };
         for mut s in strokes {
             for p in &mut s.points {
-                p.x += d;
-                p.y += d;
+                p.x += shift.x;
+                p.y += shift.y;
             }
             pg.strokes.push(s);
             sel.strokes.push(pg.strokes.len() - 1);
         }
         for mut p in pictures {
-            p.x += d;
-            p.y += d;
+            p.x += shift.x;
+            p.y += shift.y;
             pg.pictures.push(p);
             sel.pictures.push(pg.pictures.len() - 1);
         }
         self.selection = Some(sel);
-        self.tool = Tool::Lasso;
+        self.after_paste();
         self.push_undo(page, before);
         self.touch(now);
-        self.pop_selection(now);
+    }
+
+    /// What was just pasted is selected, ready to be moved: with a mouse that takes the lasso
+    /// (the pen tool would draw instead); in "pen only" mode fingers move it, so the tool stays.
+    fn after_paste(&mut self) {
+        if !(self.lib.pen_only && cfg!(target_os = "android")) {
+            self.tool = Tool::Lasso;
+        }
     }
 
     /// Text on the clipboard: our own note means copied ink; a path to a PNG file (a file
@@ -2390,10 +2489,9 @@ impl PenNotesApp {
         self.push_undo(page, before);
         let idx = self.nb().pages[page].pictures.len() - 1;
         self.selection = Some(Selection { page, strokes: vec![], pictures: vec![idx] });
-        self.tool = Tool::Lasso;
+        self.after_paste();
         self.touch(now);
-        self.pop_selection(now);
-        self.show_toast("Picture pasted. Drag it to move it, pull the corner to resize.", now);
+        self.show_toast("Picture pasted. Drag it to move it, pull a corner to resize it.", now);
     }
 
     fn duplicate_selection(&mut self, now: f64) {
@@ -2440,7 +2538,7 @@ impl PenNotesApp {
                 // No shadow on e-ink (a grey smudge there): a thin edge instead.
                 painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, if dark { Color32::from_gray(110) } else { Color32::from_gray(150) }), egui::StrokeKind::Outside);
             } else {
-                let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 22, spread: 0, color: Color32::from_black_alpha(if dark { 150 } else { 38 }) };
+                let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 30 }) };
                 painter.add(soft_shadow(shadow).as_shape(rect, CornerRadius::same(2)));
             }
             let pp = painter.with_clip_rect(rect.intersect(view));
@@ -2597,19 +2695,8 @@ impl PenNotesApp {
             _ => {}
         }
 
-        // Selection box.
-        if let Some(sel) = &self.selection {
-            if sel.page < n {
-                let xf = self.page_xf(view, sel.page);
-                if let Some(b) = selection_bounds(&self.nb().pages[sel.page], sel) {
-                    let r = xf.rect_to_screen(b.expand(4.0));
-                    let pts = vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
-                    dashed_polyline(&painter, &pts, true, egui::Stroke::new(1.5, SELECTION));
-                    // Pull this corner to resize.
-                    painter.circle(r.right_bottom(), 7.0, Color32::WHITE, egui::Stroke::new(2.0, SELECTION));
-                }
-            }
-        }
+        // The selection: its outline and handles.
+        self.paint_selection(&painter, view);
 
         // Laser pointer.
         if self.laser_mode == LaserMode::Trail {
@@ -3039,7 +3126,6 @@ impl PenNotesApp {
         self.selection = None;
         self.touch(now);
         self.go_to_page(at, now);
-        self.pop(at, Rect::from_min_size(Pos2::ZERO, vec2(PAGE_W, PAGE_H)), now);
         self.show_toast(format!("Page {} added", at + 1), now);
     }
 
@@ -3190,21 +3276,17 @@ impl PenNotesApp {
         ctx.content_rect().width() < TOOLBAR_ONE_ROW_WIDTH
     }
 
-    /// The tool buttons, the selected one's soft background sliding from tool to tool.
+    /// The tool buttons; the picked one sits on a soft background.
     fn tool_buttons(&mut self, ui: &mut Ui) {
         let dark = self.lib.dark_mode;
         let t = Theme::of(dark);
-        let tools = [Tool::Hand, Tool::Pen, Tool::Highlighter, Tool::Eraser, Tool::Lasso, Tool::Text, Tool::Ruler, Tool::Laser];
-        let slide_bg = ui.painter().add(Shape::Noop);
-        let first_left = ui.cursor().left();
-        let mut sel_rect: Option<Rect> = None;
-        for tool in tools {
+        for tool in ALL_TOOLS {
             let tip = match tool {
-                Tool::Hand => "Hand: scroll and swipe between pages (V)",
+                Tool::Hand => "Hand: scroll, and tap to select (V)",
                 Tool::Pen => "Pen (P)",
                 Tool::Highlighter => "Highlighter (H)",
                 Tool::Eraser => "Eraser (E)",
-                Tool::Lasso => "Lasso: select, move, resize (L)",
+                Tool::Lasso => "Lasso: circle things to select them (L)",
                 Tool::Text => "Text: tap the page and type (T)",
                 Tool::Laser => "Laser pointer (K)",
                 Tool::Ruler => "Ruler: straight lines (R)",
@@ -3212,43 +3294,27 @@ impl PenNotesApp {
             let pen_c = display_color(self.pen_color, dark);
             let hl_c = display_color(self.hl_color, dark);
             let brush = self.pen_brush;
-            let resp = icon_button_ex(ui, self.tool == tool, false, tip, t.fg, |p, r, _c| icons::draw_tool_icon(p, r, tool, pen_c, hl_c, brush, dark));
-            if self.tool == tool {
-                sel_rect = Some(resp.rect);
-            }
-            if resp.clicked() {
+            if icon_button_ex(ui, self.tool == tool, tip, t.fg, |p, r, _c| icons::draw_tool_icon(p, r, tool, pen_c, hl_c, brush, dark)).clicked() {
                 self.set_tool(tool);
             }
         }
-        if let Some(sr) = sel_rect {
-            let target = sr.left() - first_left;
-            let x = motion::ease_value(ui.ctx(), egui::Id::new("tool-slide"), target, 0.28);
-            let r = Rect::from_min_size(pos2(first_left + x, sr.top()), sr.size());
-            ui.painter().set(slide_bg, Shape::rect_filled(r, 10.0, t.accent_soft));
-        }
     }
 
+    /// The toolbar: a floating pill with the tools, the colours and the picked tool's options.
+    /// Nothing in it moves when the tool changes: its left end is placed for its widest
+    /// contents (the tools stay right under the pen) and the rest just shows at once.
     fn tool_bar(&mut self, ui: &mut Ui, two_rows: bool) {
         let dark = self.lib.dark_mode;
-        let t = Theme::of(dark);
         let now = ui.ctx().input(|i| i.time);
-        if self.tool != self.bar_tool {
-            self.bar_tool = self.tool;
-            self.tool_switched = now;
-        }
-        let fade = {
-            let f = (((now - self.tool_switched) / 0.25).clamp(0.0, 1.0)) as f32;
-            if f < 1.0 {
-                ui.ctx().request_repaint();
-            }
-            1.0 - (1.0 - f).powi(3)
-        };
+        let tools_w = ALL_TOOLS.len() as f32 * 40.0;
+        let most_colours = PEN_COLORS.len().max(HIGHLIGHTER_COLORS.len());
         if two_rows {
             // Tools and as many colours as fit, then the tool's options below.
             let max_swatches = (((ui.available_width() - 470.0) / 32.0).floor().max(2.0)) as usize;
             ui.vertical(|ui| {
                 ui.add_space(1.0);
-                centred_pill(ui, egui::Id::new("tool-pill-row1"), 760.0, dark, |ui| {
+                let widest = tools_w + 34.0 + most_colours.min(max_swatches) as f32 * 30.0 + 40.0;
+                pill_row(ui, widest, dark, |ui| {
                     self.tool_buttons(ui);
                     ui.add_space(6.0);
                     separator_v(ui, dark);
@@ -3257,73 +3323,25 @@ impl PenNotesApp {
                 });
                 ui.add_space(5.0);
                 if self.options_width() > 0.0 {
-                    let estimate = self.options_width() + 20.0;
-                    centred_pill(ui, egui::Id::new("tool-pill-row2"), estimate, dark, |ui| {
-                        ui.scope(|ui| {
-                            ui.multiply_opacity(fade);
-                            self.tool_options(ui, now);
-                        });
-                    });
+                    let widest = self.options_width() + 20.0;
+                    pill_row(ui, widest, dark, |ui| self.tool_options(ui));
                 }
             });
             return;
         }
-        // The toolbar is a floating pill, centred using its width from the last frame.
-        let width_id = egui::Id::new("tool-pill-width");
-        let swatches = if self.tool == Tool::Highlighter { HIGHLIGHTER_COLORS.len() } else { PEN_COLORS.len() };
-        let estimate = 8.0 * 40.0 + 34.0 + swatches as f32 * 30.0 + 34.0 + self.options_width() + 20.0;
-        let last_w: f32 = ui.ctx().data(|d| d.get_temp(width_id)).unwrap_or(estimate);
-        let pad = ((ui.available_width() - last_w) / 2.0).max(0.0);
-        ui.horizontal_centered(|ui| {
-            ui.add_space(pad);
-            let pill = egui::Frame::new()
-                .fill(t.raised)
-                .stroke(egui::Stroke::new(1.0, t.line))
-                .corner_radius(16)
-                .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 22 }) }))
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        self.tool_buttons(ui);
-                        ui.add_space(6.0);
-                        separator_v(ui, dark);
-                        ui.add_space(6.0);
-                        // Colours and the tool's options change with the tool: the bar eases to
-                        // its new length (measured last frame) and the options fade in.
-                        let rest_id = egui::Id::new("tool-pill-rest");
-                        let measured: Option<f32> = ui.ctx().data(|d| d.get_temp(rest_id));
-                        let target = measured.unwrap_or(swatches as f32 * 30.0 + 40.0 + self.options_width() + 20.0);
-                        let w_anim = motion::ease_value(ui.ctx(), rest_id.with("anim"), target, 0.3);
-                        let (rect, _) = ui.allocate_exact_size(vec2(w_anim, 36.0), Sense::hover());
-                        let mut child = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(Rect::from_min_size(rect.min, vec2(4000.0, rect.height())))
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        child.set_clip_rect(rect.expand2(vec2(0.0, 6.0)).intersect(ui.clip_rect()));
-                        child.spacing_mut().item_spacing.x = 4.0;
-                        self.color_row(&mut child, now, usize::MAX);
-                        if self.options_width() > 0.0 {
-                            child.add_space(6.0);
-                            separator_v(&mut child, dark);
-                            child.add_space(6.0);
-                            child.scope(|ui| {
-                                ui.multiply_opacity(fade);
-                                self.tool_options(ui, now);
-                            });
-                        }
-                        let content_w = child.min_rect().width();
-                        if measured.is_none_or(|m| (m - content_w).abs() > 0.5) {
-                            ui.ctx().data_mut(|d| d.insert_temp(rest_id, content_w));
-                            ui.ctx().request_repaint();
-                        }
-                    });
-                });
-            let w = pill.response.rect.width();
-            if (w - last_w).abs() > 0.5 {
-                ui.ctx().data_mut(|d| d.insert_temp(width_id, w));
-                ui.ctx().request_repaint();
+        let most_options = ALL_TOOLS.iter().map(|t| options_width_of(*t)).fold(0.0, f32::max);
+        let widest = tools_w + 34.0 + most_colours as f32 * 30.0 + 40.0 + 34.0 + most_options + 20.0;
+        pill_row(ui, widest, dark, |ui| {
+            self.tool_buttons(ui);
+            ui.add_space(6.0);
+            separator_v(ui, dark);
+            ui.add_space(6.0);
+            self.color_row(ui, now, usize::MAX);
+            if self.options_width() > 0.0 {
+                ui.add_space(6.0);
+                separator_v(ui, dark);
+                ui.add_space(6.0);
+                self.tool_options(ui);
             }
         });
     }
@@ -3338,24 +3356,10 @@ impl PenNotesApp {
     }
 
     fn options_width(&self) -> f32 {
-        match self.tool {
-            Tool::Pen => 3.0 * 40.0 + 6.0 * 28.0 + 20.0,
-            Tool::Highlighter | Tool::Ruler => 6.0 * 28.0,
-            Tool::Eraser => 2.0 * 70.0 + 6.0 * 28.0 + 20.0,
-            Tool::Lasso => {
-                2.0 * 90.0
-                    + if self.selection.is_some() { 180.0 } else { 0.0 }
-                    + if self.selected_chart().is_some() { 90.0 } else { 0.0 }
-                    + if self.selected_text().is_some() { 80.0 } else { 0.0 }
-                    + if !self.selection_strokes().is_empty() { 120.0 } else { 0.0 }
-            }
-            Tool::Laser => 2.0 * 60.0,
-            Tool::Text => text_cards::TEXT_SIZES.len() as f32 * 40.0,
-            Tool::Hand => 0.0,
-        }
+        options_width_of(self.tool)
     }
 
-    fn tool_options(&mut self, ui: &mut Ui, now: f64) {
+    fn tool_options(&mut self, ui: &mut Ui) {
         let dark = self.lib.dark_mode;
         let fg = fg_color(dark);
         match self.tool {
@@ -3378,46 +3382,10 @@ impl PenNotesApp {
                 thickness_row(ui, &mut self.eraser_step, fg, dark);
             }
             Tool::Lasso => {
+                // Cut, Copy, Paste and the rest are in the menu next to the selection (touch and
+                // hold the page, or right-click it, to paste).
                 ui.selectable_value(&mut self.lasso_mode, LassoMode::Freehand, "Freehand");
                 ui.selectable_value(&mut self.lasso_mode, LassoMode::Rectangle, "Rectangle");
-                if self.selection.is_some() {
-                    ui.add_space(8.0);
-                    if let Some((page, pic)) = self.selected_chart() {
-                        if ui.button("Edit chart").clicked() {
-                            self.open_chart_editor(page, pic);
-                        }
-                    }
-                    if let Some((page, pic)) = self.selected_text() {
-                        if ui.button("Edit text").clicked() {
-                            self.open_text_editor(page, pic);
-                        }
-                    }
-                    if !self.selection_strokes().is_empty() && ui.button("Save as symbol").on_hover_text("Keep this ink in My symbols, to insert it again anywhere").clicked() {
-                        self.save_selection_as_symbol(now);
-                    }
-                    if ui.button("Copy").clicked() {
-                        let ctx = ui.ctx().clone();
-                        self.copy_selection(&ctx, false, now);
-                    }
-                    if ui.button("Cut").clicked() {
-                        let ctx = ui.ctx().clone();
-                        self.copy_selection(&ctx, true, now);
-                    }
-                    if ui.button("Duplicate").clicked() {
-                        self.duplicate_selection(now);
-                    }
-                    if ui.button("Delete").clicked() {
-                        self.delete_selection(now);
-                    }
-                }
-                if self.ink_clipboard.is_some() {
-                    if self.selection.is_none() {
-                        ui.add_space(8.0);
-                    }
-                    if ui.button("Paste").clicked() {
-                        self.paste_request = true;
-                    }
-                }
             }
             Tool::Laser => {
                 ui.selectable_value(&mut self.laser_mode, LaserMode::Dot, "Dot");
@@ -3535,7 +3503,6 @@ impl PenNotesApp {
                     self.nb_mut().pages.push(Page { template, ..Default::default() });
                     self.touch(now);
                     self.go_to_page(at, now);
-                    self.pop(at, Rect::from_min_size(Pos2::ZERO, vec2(PAGE_W, PAGE_H)), now);
                 }
             });
             ui.add_space(10.0);
@@ -3661,8 +3628,8 @@ impl PenNotesApp {
                         let Some(item) = items.get(row * per_row + k) else { break };
                         let (r, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let hov = anim(&ctx, resp.id.with("lift"), resp.hovered(), 0.16);
-                        let press = anim(&ctx, resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
+                        let hov = shown(resp.hovered());
+                        let press = shown(resp.is_pointer_button_down_on());
                         let lift = -4.0 * hov + 2.0 * press;
                         let page_r = Rect::from_min_size(r.min + vec2(0.0, lift), vec2(card_w, page_h));
                         match *item {
@@ -4320,6 +4287,7 @@ impl PenNotesApp {
                 ui.heading("Notebook name");
                 let r = ui.text_edit_singleline(&mut name);
                 crate::keyboard::note(ui.ctx(), &r, &name, crate::keyboard::Kind::Line);
+                text_menu(&r, &mut name, false, true);
                 focus_once(ui, &r);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -4353,6 +4321,7 @@ impl PenNotesApp {
                 ui.heading("Rename folder");
                 let r = ui.text_edit_singleline(&mut name);
                 crate::keyboard::note(ui.ctx(), &r, &name, crate::keyboard::Kind::Line);
+                text_menu(&r, &mut name, false, true);
                 focus_once(ui, &r);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -4518,24 +4487,15 @@ impl PenNotesApp {
             self.toast = None;
             return;
         }
-        // E-ink: no fading in and out (every in-between frame is another slow redraw); it just
-        // goes away when its time is up.
-        let eink = self.lib.eink;
-        let alpha = if eink { 1.0 } else { ((3.0 - age).min(0.4) / 0.4) as f32 };
-        let rise = if eink { 0.0 } else { (1.0 - (age / 0.25).min(1.0) as f32) * 10.0 };
+        // It shows, stays still and goes when its time is up: no sliding or fading (and no
+        // frames drawn meanwhile but the one that takes it away).
         let wrap = (view.width() - 100.0).max(160.0);
-        let galley = ui.painter().layout(text, FontId::proportional(14.0), Color32::WHITE.gamma_multiply(alpha), wrap);
-        let r = Rect::from_center_size(pos2(view.center().x, view.bottom() - 35.0 - galley.size().y / 2.0 + rise), galley.size() + vec2(40.0, 18.0));
-        let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha((70.0 * alpha) as u8) };
-        ui.painter().add(soft_shadow(shadow).as_shape(r, CornerRadius::same(20)));
-        ui.painter().rect_filled(r, 20.0, Color32::from_rgba_unmultiplied(0x2A, 0x2A, 0x33, (240.0 * alpha) as u8));
-        ui.painter().circle_filled(pos2(r.left() + 16.0, r.top() + 9.0 + 8.5), 3.5, ACCENT.gamma_multiply(alpha));
+        let galley = ui.painter().layout(text, FontId::proportional(14.0), Color32::WHITE, wrap);
+        let r = Rect::from_center_size(pos2(view.center().x, view.bottom() - 35.0 - galley.size().y / 2.0), galley.size() + vec2(40.0, 18.0));
+        ui.painter().rect_filled(r, 20.0, Color32::from_rgb(0x2A, 0x2A, 0x33));
+        ui.painter().circle_filled(pos2(r.left() + 16.0, r.top() + 9.0 + 8.5), 3.5, ACCENT);
         ui.painter().galley(r.min + vec2(28.0, 9.0), galley, Color32::WHITE);
-        if eink {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((3.0 - age).max(0.0) + 0.02));
-        } else {
-            ui.ctx().request_repaint();
-        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((3.0 - age).max(0.0) + 0.02));
     }
 
     /// Screenshot test: gestures made with a pretend pen (page points).
@@ -4790,7 +4750,7 @@ impl PenNotesApp {
                     pt.y += d.y - 300.0;
                 }
             }
-            self.active = Some(Active::Move { page, last: Pos2::ZERO, before });
+            self.active = Some(Active::Move { page, last: Pos2::ZERO, before, start: Pos2::ZERO, at: 0.0, moved: true });
             self.finish(1.0);
         }
         // Screenshot test: start further down the notebook (page points from the top).
@@ -4865,7 +4825,6 @@ impl eframe::App for PenNotesApp {
         let dark = self.lib.dark_mode;
         let now = ctx.input(|i| i.time);
         self.take_screenshot_when_ready(&ctx);
-        self.note_clicks(&ctx, now);
 
         let theme = Theme::of(dark);
         let bar_fill = theme.bar;
@@ -4923,10 +4882,9 @@ impl eframe::App for PenNotesApp {
                     self.canvas_input(ui, view);
                     self.watch_page_turns(Some(view), now);
                     self.paint_pages(ui, view);
-                    let pp = ui.painter_at(view);
-                    self.paint_pops(&ctx, &pp, view);
                     self.paint_page_badge(ui, view);
                     self.text_overlay(ui, view, now);
+                    self.edit_menus(&ctx, view, now);
                     // While the pen is down, frames keep coming (on an e-ink screen only when the
                     // pen moves: each frame there is a slow redraw of the screen).
                     if self.glide.is_some() || self.fling.abs() > 1.0 || (self.active.is_some() && !self.lib.eink) {
@@ -4950,8 +4908,7 @@ impl eframe::App for PenNotesApp {
         self.paint_import_progress(&ctx);
         self.poll_pdf_job(&ctx, now);
         self.paint_pdf_progress(&ctx);
-        self.paint_screen_fade(&ctx, now);
-        self.paint_ripples(&ctx, now);
+        self.watch_screen_change(now);
         self.free_unused_textures();
         self.sync_tick(&ctx, now);
         // Leaving the app (another app, the home screen, the screen turned off): save at once. On
@@ -4983,6 +4940,30 @@ impl eframe::App for PenNotesApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_if_needed(f64::MAX, true);
     }
+
+    /// Before each frame sees the screen's touches: which touch drives the pointer (the pen
+    /// always can, so a hand on the screen no longer swallows its taps on buttons), and Ctrl+V on
+    /// a keyboard pastes from Android's clipboard.
+    #[allow(unused_variables)]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(target_os = "android")]
+        {
+            if winit::platform::android::take_paste_keys() > 0 {
+                raw_input.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+                if let Some(t) = crate::android_clipboard::get_text().filter(|t| !t.is_empty()) {
+                    raw_input.events.push(egui::Event::Paste(t.replace("\r\n", "\n")));
+                }
+            }
+            // In "pen only" mode a finger on the page scrolls, selects and moves things: it
+            // leaves the pointer to the pen and to fingers on buttons and menus.
+            let pages_here = self.lib.pen_only && matches!(self.screen, Screen::Editor) && !ui_open(ctx);
+            let view = self.last_view;
+            let mut tp = std::mem::take(&mut self.touch_pointer);
+            let modifiers = ctx.input(|i| i.modifiers);
+            tp.route(&mut raw_input.events, modifiers, winit::platform::android::touch_is_pen, |p| pages_here && view.contains(p) && !self.overlay_blocks(p) && !ui_at(ctx, p));
+            self.touch_pointer = tp;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------- helpers
@@ -4991,18 +4972,34 @@ impl eframe::App for PenNotesApp {
 /// need about this much in one row).
 const TOOLBAR_ONE_ROW_WIDTH: f32 = 1150.0;
 
-/// A floating pill centred in its row (using its width from the last frame).
-fn centred_pill(ui: &mut Ui, id: egui::Id, estimate: f32, dark: bool, add: impl FnOnce(&mut Ui)) {
+/// Every tool, in the toolbar's order.
+const ALL_TOOLS: [Tool; 8] = [Tool::Hand, Tool::Pen, Tool::Highlighter, Tool::Eraser, Tool::Lasso, Tool::Text, Tool::Ruler, Tool::Laser];
+
+/// About how wide a tool's options are in the toolbar.
+fn options_width_of(tool: Tool) -> f32 {
+    match tool {
+        Tool::Pen => 3.0 * 40.0 + 6.0 * 28.0 + 20.0,
+        Tool::Highlighter | Tool::Ruler => 6.0 * 28.0,
+        Tool::Eraser => 2.0 * 70.0 + 6.0 * 28.0 + 20.0,
+        Tool::Lasso => 2.0 * 90.0,
+        Tool::Laser => 2.0 * 60.0,
+        Tool::Text => text_cards::TEXT_SIZES.len() as f32 * 40.0,
+        Tool::Hand => 0.0,
+    }
+}
+
+/// A floating pill in its row, placed as if it were `widest` wide and centred: whatever it holds,
+/// its left end stays in the same place.
+fn pill_row(ui: &mut Ui, widest: f32, dark: bool, add: impl FnOnce(&mut Ui)) {
     let t = Theme::of(dark);
-    let last_w: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(estimate);
-    let pad = ((ui.available_width() - last_w) / 2.0).max(0.0);
-    ui.horizontal(|ui| {
+    let pad = ((ui.available_width() - widest) / 2.0).max(0.0);
+    ui.horizontal_centered(|ui| {
         ui.add_space(pad);
-        let pill = egui::Frame::new()
+        egui::Frame::new()
             .fill(t.raised)
             .stroke(egui::Stroke::new(1.0, t.line))
             .corner_radius(16)
-            .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 22 }) }))
+            .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(if dark { 70 } else { 16 }) }))
             .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -5010,11 +5007,6 @@ fn centred_pill(ui: &mut Ui, id: egui::Id, estimate: f32, dark: bool, add: impl 
                     add(ui);
                 });
             });
-        let w = pill.response.rect.width();
-        if (w - last_w).abs() > 0.5 {
-            ui.ctx().data_mut(|d| d.insert_temp(id, w));
-            ui.ctx().request_repaint();
-        }
     });
 }
 
@@ -5074,24 +5066,83 @@ fn selection_bounds(pg: &Page, sel: &Selection) -> Option<Rect> {
     if r.is_positive() { Some(r) } else { None }
 }
 
-/// A one-line text box. On Android, where there are no Cmd+C / Cmd+V keys, Paste (and Copy, for
-/// text that isn't secret) buttons sit next to it and use Android's clipboard.
+/// A one-line text box, with the menu to cut, copy and paste (see [`text_menu`]).
 fn text_field(ui: &mut Ui, text: &mut String, width: f32, secret: bool) {
     let r = ui.add(egui::TextEdit::singleline(text).desired_width(width).password(secret));
     crate::keyboard::note(ui.ctx(), &r, text, if secret { crate::keyboard::Kind::Secret } else { crate::keyboard::Kind::Line });
-    #[cfg(target_os = "android")]
-    {
-        if ui.button("Paste").clicked() {
-            match crate::android_clipboard::get_text() {
-                Some(t) if !t.trim().is_empty() => *text = t.trim().replace(['\n', '\r'], ""),
-                _ => {}
+    text_menu(&r, text, secret, true);
+}
+
+/// Touch and hold a text box (or right-click it): Cut, Copy, Paste and Select all, as in
+/// other apps. A keyboard's Ctrl+X, C, V and A work in it too. Secret text can't be cut or
+/// copied; a one-line box takes pasted text as one line.
+pub(crate) fn text_menu(r: &egui::Response, text: &mut String, secret: bool, one_line: bool) {
+    use egui::text::CCursor;
+    use egui::text_selection::CCursorRange;
+    let ctx = r.ctx.clone();
+    let id = r.id;
+    r.context_menu(|ui| {
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+        let n = text.chars().count();
+        let (a, b) = state.cursor.char_range().map(|c| c.as_sorted_char_range()).map(|r| (r.start.0.min(n), r.end.0.min(n))).unwrap_or((n, n));
+        let byte = |t: &str, ci: usize| t.char_indices().nth(ci).map(|(i, _)| i).unwrap_or(t.len());
+        let (ba, bb) = (byte(text, a), byte(text, b));
+        let put_cursor = |state: &mut egui::text_edit::TextEditState, from: usize, to: usize| {
+            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(from), CCursor::new(to))));
+        };
+        let mut done = false;
+        if !secret && a < b {
+            if ui.button("Cut").clicked() {
+                ctx.copy_text(text[ba..bb].to_owned());
+                text.replace_range(ba..bb, "");
+                put_cursor(&mut state, a, a);
+                done = true;
+            }
+            if ui.button("Copy").clicked() {
+                ctx.copy_text(text[ba..bb].to_owned());
+                done = true;
             }
         }
-        if !secret && !text.is_empty() && ui.button("Copy").clicked() {
-            crate::android_clipboard::set_text(text);
+        if ui.button("Paste").clicked() {
+            #[cfg(target_os = "android")]
+            {
+                // Android's clipboard, read here (egui has none there).
+                if let Some(t) = crate::android_clipboard::get_text() {
+                    let t = if one_line { t.trim().replace(['\n', '\r'], " ") } else { t.replace("\r\n", "\n") };
+                    text.replace_range(ba..bb, &t);
+                    let end = a + t.chars().count();
+                    put_cursor(&mut state, end, end);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                // The system's clipboard comes as a paste into the box (which keeps a one-line
+                // box on one line itself).
+                let _ = one_line;
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            done = true;
         }
-    }
+        if n > 0 && ui.button("Select all").clicked() {
+            put_cursor(&mut state, 0, n);
+            done = true;
+        }
+        if done {
+            state.store(&ctx, id);
+            ctx.memory_mut(|m| m.request_focus(id));
+            ui.close();
+        }
+    });
 }
+
+/// How to paste, after a Copy or Cut.
+const PASTE_HINT: &str = if cfg!(target_os = "android") {
+    "Touch and hold the page to paste (or Ctrl+V)."
+} else if cfg!(target_os = "macos") {
+    "Press Cmd+V, or right-click the page, to paste."
+} else {
+    "Press Ctrl+V, or right-click the page, to paste."
+};
 
 /// What the computer's clipboard holds after copying ink, so pasting it here is recognised.
 const INK_CLIPBOARD_NOTE: &str = "Pen Notes ink";
@@ -5159,8 +5210,8 @@ pub fn setup_style(ctx: &egui::Context, dark: bool) {
     v.window_stroke = egui::Stroke::new(1.0, t.line);
     v.window_corner_radius = CornerRadius::same(16);
     v.menu_corner_radius = CornerRadius::same(12);
-    v.window_shadow = soft_shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(if dark { 140 } else { 45 }) });
-    v.popup_shadow = soft_shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 35 }) });
+    v.window_shadow = soft_shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 34 }) });
+    v.popup_shadow = soft_shadow(egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 30 }) });
     v.extreme_bg_color = if dark { Color32::from_rgb(0x13, 0x13, 0x16) } else { Color32::from_rgb(0xF6, 0xF4, 0xF0) };
     v.faint_bg_color = t.hover;
     v.hyperlink_color = t.accent_text;
@@ -5190,7 +5241,8 @@ pub fn setup_style(ctx: &egui::Context, dark: bool) {
     let eink = crate::ink::eink();
     ctx.tessellation_options_mut(|o| o.feathering = !eink);
     ctx.global_style_mut(|s| {
-        s.animation_time = if eink { 0.0 } else { 0.16 };
+        // Menus, windows and sections open at once.
+        s.animation_time = 0.0;
         s.scroll_animation = if eink { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
         s.spacing.button_padding = vec2(12.0, 6.0);
         s.spacing.item_spacing = vec2(8.0, 7.0);
@@ -5281,7 +5333,7 @@ fn separator_v(ui: &mut Ui, dark: bool) {
 }
 
 fn icon_button(ui: &mut Ui, selected: bool, tip: &str, fg: Color32, draw: impl FnOnce(&Painter, Rect, Color32)) -> egui::Response {
-    icon_button_ex(ui, selected, true, tip, fg, draw)
+    icon_button_ex(ui, selected, tip, fg, draw)
 }
 
 /// A folder: a soft card with a tab and a sheet of paper peeking out.
@@ -5380,11 +5432,17 @@ fn draw_chevron_left(p: &Painter, r: Rect, c: Color32) {
 /// page takes no scrolling, zooming or new strokes: a menu or Popup, a dialog (Modal), or an
 /// area such as the symbols list or a text box's bar.
 fn input_covered(ctx: &egui::Context) -> bool {
-    if egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some()) {
-        return true;
-    }
-    let pos = ctx.input(|i| i.pointer.latest_pos());
-    pos.and_then(|p| ctx.layer_id_at(p)).is_some_and(|l| l.order != egui::Order::Background)
+    ui_open(ctx) || ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| ui_at(ctx, p))
+}
+
+/// A menu (Popup) or a dialog (Modal) is open.
+fn ui_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some())
+}
+
+/// Something floats over the pages at `p` (screen): a window, a menu, a text box's bar.
+fn ui_at(ctx: &egui::Context, p: Pos2) -> bool {
+    ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
 }
 
 fn draw_sidebar_icon(p: &Painter, r: Rect, c: Color32) {

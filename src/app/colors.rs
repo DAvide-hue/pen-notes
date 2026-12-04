@@ -180,22 +180,19 @@ impl PenNotesApp {
             }
         }
         let mut in_row = false;
-        for (i, (c, name)) in colors.into_iter().enumerate().filter(|(i, _)| shown.contains(i)) {
+        for (c, name) in colors.into_iter().enumerate().filter(|(i, _)| shown.contains(i)).map(|(_, c)| c) {
             let selected = rgb(cur) == rgb(c);
             in_row |= selected;
+            // Always the same size: a ring marks the picked colour, a soft disc a press.
             let (r, resp) = ui.allocate_exact_size(vec2(28.0, 32.0), Sense::click());
-            let id = ui.id().with(("swatch", hl, i));
-            let sel_t = anim(ui.ctx(), id.with("sel"), selected, 0.18);
-            let hov_t = anim(ui.ctx(), id.with("hov"), resp.hovered(), 0.12);
-            let press = if resp.is_pointer_button_down_on() { 0.9 } else { 1.0 };
-            let shown = display_color([c[0], c[1], c[2], 0xFF], dark);
-            let radius = (9.5 + hov_t * 1.0 - sel_t * 0.5) * press;
-            if sel_t > 0.01 {
-                let ring = egui::Stroke::new(2.0, t.accent_text.gamma_multiply(sel_t));
-                ui.painter().circle_stroke(r.center(), 10.0 + 3.0 * sel_t, ring);
+            let fill = display_color([c[0], c[1], c[2], 0xFF], dark);
+            if selected {
+                ui.painter().circle_stroke(r.center(), 13.0, egui::Stroke::new(2.0, t.accent_text));
+            } else if resp.hovered() || resp.is_pointer_button_down_on() {
+                ui.painter().circle_filled(r.center(), 13.0, t.hover);
             }
-            ui.painter().circle_filled(r.center(), radius, shown);
-            ui.painter().circle_stroke(r.center(), radius, egui::Stroke::new(1.0, Color32::from_black_alpha(if dark { 0 } else { 30 })));
+            ui.painter().circle_filled(r.center(), 9.5, fill);
+            ui.painter().circle_stroke(r.center(), 9.5, egui::Stroke::new(1.0, Color32::from_black_alpha(if dark { 0 } else { 30 })));
             if resp.on_hover_text(name).clicked() {
                 // Keep the opacity chosen in the palette.
                 self.pick_color([c[0], c[1], c[2], cur[3]], now);
@@ -205,9 +202,11 @@ impl PenNotesApp {
         // The rainbow button.
         let (r, resp) = ui.allocate_exact_size(vec2(30.0, 32.0), Sense::click());
         let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-        let hov_t = anim(ui.ctx(), ui.id().with("rainbow-hov"), resp.hovered() || open, 0.12);
+        if resp.hovered() || open || resp.is_pointer_button_down_on() {
+            ui.painter().circle_filled(r.center(), 14.0, t.hover);
+        }
         let inner = if in_row { t.raised } else { display_color([cur[0], cur[1], cur[2], 0xFF], dark) };
-        draw_rainbow(ui.painter(), r.center(), 10.5 + hov_t, inner);
+        draw_rainbow(ui.painter(), r.center(), 10.5, inner);
         if in_row {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, "+", FontId::proportional(13.0), t.fg);
         }
@@ -241,14 +240,14 @@ impl PenNotesApp {
         let mut swatch = |ui: &mut Ui, c: [u8; 3], name: String| {
             let (r, resp) = ui.allocate_exact_size(vec2(CELL, CELL), Sense::click());
             let sel = c == rgb(cur);
-            let hov = anim(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.1);
-            let radius = 8.5 + hov * 1.5;
-            let shown = display_color([c[0], c[1], c[2], 0xFF], dark);
+            let fill = display_color([c[0], c[1], c[2], 0xFF], dark);
             if sel {
                 ui.painter().circle_stroke(r.center(), 11.0, egui::Stroke::new(2.0, t.accent_text));
+            } else if resp.hovered() {
+                ui.painter().circle_filled(r.center(), 11.0, t.hover);
             }
-            ui.painter().circle_filled(r.center(), radius, shown);
-            ui.painter().circle_stroke(r.center(), radius, egui::Stroke::new(1.0, Color32::from_black_alpha(if dark { 0 } else { 26 })));
+            ui.painter().circle_filled(r.center(), 8.5, fill);
+            ui.painter().circle_stroke(r.center(), 8.5, egui::Stroke::new(1.0, Color32::from_black_alpha(if dark { 0 } else { 26 })));
             if resp.on_hover_text(name).clicked() {
                 picked = Some(c);
             }

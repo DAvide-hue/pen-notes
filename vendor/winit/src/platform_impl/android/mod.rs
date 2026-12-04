@@ -34,6 +34,11 @@ pub(crate) use crate::icon::NoIcon as PlatformIcon;
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 
+/// Pen Notes: a stylus, or its eraser end.
+fn is_pen(tool: android_activity::input::ToolType) -> bool {
+    matches!(tool, android_activity::input::ToolType::Stylus | android_activity::input::ToolType::Eraser)
+}
+
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
 /// equates to an infinite timeout, not a zero timeout (so can't just use
 /// `Option::min`)
@@ -143,6 +148,9 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
+    /// Pen Notes: the modifier keys held at the last key event (Android reports them with each
+    /// key, not as events of their own).
+    modifiers: crate::keyboard::ModifiersState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,6 +200,7 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
+            modifiers: crate::keyboard::ModifiersState::empty(),
         })
     }
 
@@ -408,6 +417,10 @@ impl<T: 'static> EventLoop<T> {
                     // first, oldest first, so lines follow the hand closely.
                     if phase == event::TouchPhase::Moved {
                         for pointer in motion_event.pointers() {
+                            let id = crate::platform::android::touch_id(
+                                pointer.pointer_id() as u64,
+                                is_pen(pointer.tool_type()),
+                            );
                             for past in pointer.history() {
                                 let event = event::Event::WindowEvent {
                                     window_id,
@@ -415,7 +428,7 @@ impl<T: 'static> EventLoop<T> {
                                         device_id,
                                         phase,
                                         location: PhysicalPosition { x: past.x() as _, y: past.y() as _ },
-                                        id: pointer.pointer_id() as u64,
+                                        id,
                                         force: Some(Force::Normalized(past.pressure() as f64)),
                                     }),
                                 };
@@ -430,14 +443,10 @@ impl<T: 'static> EventLoop<T> {
                             "Input event {device_id:?}, {phase:?}, loc={location:?}, \
                              pointer={pointer:?}"
                         );
-                        // Pen Notes: remember whether this touch is a pen (stylus) or a finger.
-                        crate::platform::android::record_touch_tool(
+                        // Pen Notes: the id says whether this touch is a pen (stylus) or a finger.
+                        let id = crate::platform::android::touch_id(
                             pointer.pointer_id() as u64,
-                            matches!(
-                                pointer.tool_type(),
-                                android_activity::input::ToolType::Stylus
-                                    | android_activity::input::ToolType::Eraser
-                            ),
+                            is_pen(pointer.tool_type()),
                         );
                         let event = event::Event::WindowEvent {
                             window_id,
@@ -445,7 +454,7 @@ impl<T: 'static> EventLoop<T> {
                                 device_id,
                                 phase,
                                 location,
-                                id: pointer.pointer_id() as u64,
+                                id,
                                 force: Some(Force::Normalized(pointer.pressure() as f64)),
                             }),
                         };
@@ -470,6 +479,30 @@ impl<T: 'static> EventLoop<T> {
                             KeyAction::Up => event::ElementState::Released,
                             _ => event::ElementState::Released,
                         };
+
+                        // Pen Notes: Ctrl, Shift, Alt and Meta, as Android reports them with each
+                        // key, become ModifiersChanged (so Ctrl+C, Ctrl+Z… work); Ctrl+V is
+                        // counted for the app, which reads Android's clipboard itself.
+                        let meta = key.meta_state();
+                        let mut mods = crate::keyboard::ModifiersState::empty();
+                        mods.set(crate::keyboard::ModifiersState::SHIFT, meta.shift_on());
+                        mods.set(crate::keyboard::ModifiersState::CONTROL, meta.ctrl_on());
+                        mods.set(crate::keyboard::ModifiersState::ALT, meta.alt_on());
+                        mods.set(crate::keyboard::ModifiersState::SUPER, meta.meta_on());
+                        if mods != self.modifiers {
+                            self.modifiers = mods;
+                            let event = event::Event::WindowEvent {
+                                window_id: window::WindowId(WindowId),
+                                event: event::WindowEvent::ModifiersChanged(mods.into()),
+                            };
+                            callback(event, self.window_target());
+                        }
+                        if state == event::ElementState::Pressed
+                            && ((keycode == Keycode::V && meta.ctrl_on() && !meta.alt_on())
+                                || (keycode == Keycode::Insert && meta.shift_on()))
+                        {
+                            crate::platform::android::note_paste_key();
+                        }
 
                         let key_char = keycodes::character_map_and_combine_key(
                             android_app,

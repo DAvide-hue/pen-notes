@@ -14,7 +14,11 @@ account, no subscription, no ads, no tracking.
   forth over writing and it's gone (Undo brings it back). It knows formulas: a fraction goes with
   its bar and an equation with its signs, while an "m" written on a fraction bar or a wave drawn
   across an axis erases nothing.
-- Lasso to select, move, resize, recolour, copy and paste ink, also from one page to another.
+- Lasso to select, move, resize, recolour, copy and paste ink, also from one page to another:
+  circling part of a stroke takes all of it. Or just tap a line, a shape or a picture to select
+  it (with a finger too, on Android), pull its handles to stretch or resize it, each shape on its
+  own, and pick Cut, Copy, Duplicate or Delete from the small menu above it. Touch and hold the
+  page to paste there. With a keyboard: Ctrl/Cmd+C, X, V, Z, Y (or Shift+Z), A, D and Delete.
 - **Hold to snap**: draw a line, circle, ellipse, triangle, rectangle or polygon and keep the pen
   still, and it becomes a clean shape. Keep holding and move to change its size or form (a circle becomes an
   ellipse, a rectangle a square), with its size in centimetres next to the pen.

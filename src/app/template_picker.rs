@@ -126,6 +126,7 @@ impl PenNotesApp {
                     ui.label("Name");
                     let r = ui.add(egui::TextEdit::singleline(&mut pk.name).desired_width(280.0));
                     crate::keyboard::note(ui.ctx(), &r, &pk.name, crate::keyboard::Kind::Line);
+                    text_menu(&r, &mut pk.name, false, true);
                     if r.changed() {
                         pk.name_auto = false;
                     }
@@ -184,8 +185,8 @@ impl PenNotesApp {
                                 resp.scroll_to_me(Some(egui::Align::Center));
                                 pk.shown = true;
                             }
-                            let sel = anim(ui.ctx(), resp.id.with("sel"), selected, 0.18);
-                            let hov = anim(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.14);
+                            let sel = shown(selected);
+                            let hov = shown(resp.hovered());
                             let page_r = Rect::from_min_size(r.min + vec2(0.0, -3.0 * hov), vec2(CARD_W, page_h));
                             let shadow = egui::epaint::Shadow {
                                 offset: [0, (2.0 + 4.0 * hov) as i8],
@@ -244,7 +245,7 @@ impl PenNotesApp {
                     for (i, (name, c)) in TINTS.iter().enumerate() {
                         let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
                         let col = display_color([c[0], c[1], c[2], 0xFF], dark);
-                        let s = anim(ui.ctx(), resp.id.with("s"), pk.tint as usize == i, 0.15);
+                        let s = shown(pk.tint as usize == i);
                         ui.painter().circle_filled(r.center(), 9.0 + s, col);
                         if s > 0.0 {
                             ui.painter().circle_stroke(r.center(), 12.0, egui::Stroke::new(2.0, t.accent_text.gamma_multiply(s)));
@@ -372,7 +373,6 @@ impl PenNotesApp {
                 self.selection = None;
                 self.touch(now);
                 self.go_to_page(at, now);
-                self.pop(at, Rect::from_min_size(Pos2::ZERO, vec2(PAGE_W, PAGE_H)), now);
                 self.show_toast(format!("{n} page{} added", if n == 1 { "" } else { "s" }), now);
             }
             PickerMode::ChangePage { page } => {
@@ -385,7 +385,6 @@ impl PenNotesApp {
                 if before != self.nb().pages[page] {
                     self.push_undo(page, before);
                     self.touch(now);
-                    self.pop(page, Rect::from_min_size(Pos2::ZERO, vec2(PAGE_W, PAGE_H)), now);
                 }
             }
         }

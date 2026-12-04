@@ -121,9 +121,7 @@ public final class TextInput {
                     }
                     applying = true;
                     try {
-                        if (!t.equals(field.getText().toString())) {
-                            field.setText(t);
-                        }
+                        replaceText(t);
                         select(a, b);
                     } finally {
                         applying = false;
@@ -235,9 +233,37 @@ public final class TextInput {
         }
     }
 
+    /**
+     * Turns the field's text into t with the one edit between them. Not setText: that restarts
+     * the keyboard's input, which stops a held Delete key after the first character.
+     */
+    private static void replaceText(String t) {
+        Editable e = field.getText();
+        String old = e.toString();
+        if (old.equals(t)) {
+            return;
+        }
+        int start = 0;
+        int max = Math.min(old.length(), t.length());
+        while (start < max && old.charAt(start) == t.charAt(start)) {
+            start++;
+        }
+        int end = 0;
+        while (end < old.length() - start && end < t.length() - start
+                && old.charAt(old.length() - 1 - end) == t.charAt(t.length() - 1 - end)) {
+            end++;
+        }
+        e.replace(start, old.length() - end, t, start, t.length() - end);
+    }
+
+    /** Moves the field's cursor, only if it isn't there already (each move tells the keyboard). */
     private static void select(int a, int b) {
         int n = field.length();
-        field.setSelection(Math.max(0, Math.min(a, n)), Math.max(0, Math.min(b, n)));
+        int s = Math.max(0, Math.min(a, n));
+        int f = Math.max(0, Math.min(b, n));
+        if (field.getSelectionStart() != s || field.getSelectionEnd() != f) {
+            field.setSelection(s, f);
+        }
     }
 
     /** Copies the field for the app (UI thread, LOCK held). */

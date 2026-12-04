@@ -188,29 +188,42 @@ pub mod activity {
 }
 
 // ---- Pen Notes addition: which touches come from a pen (stylus) -------------------------------
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-#[allow(clippy::declare_interior_mutable_const)]
-const NOT_PEN: AtomicBool = AtomicBool::new(false);
-static TOUCH_IS_PEN: [AtomicBool; 32] = [NOT_PEN; 32];
+/// Set in `Touch::id` when the touch is a pen (stylus or its eraser end): each touch event says
+/// itself what touched the screen, even when a finger takes the id a pen has just given up.
+pub const PEN_TOUCH: u64 = 1 << 40;
+
 static PEN_SEEN: AtomicBool = AtomicBool::new(false);
+static PASTE_KEYS: AtomicU32 = AtomicU32::new(0);
 
-/// Called for every touch event with Android's tool type.
-pub(crate) fn record_touch_tool(id: u64, is_pen: bool) {
+/// The id a touch gets: Android's pointer id, with [`PEN_TOUCH`] for a pen.
+pub(crate) fn touch_id(pointer_id: u64, is_pen: bool) -> u64 {
     if is_pen {
         PEN_SEEN.store(true, Ordering::Relaxed);
-    }
-    if let Some(slot) = TOUCH_IS_PEN.get(id as usize) {
-        slot.store(is_pen, Ordering::Relaxed);
+        pointer_id | PEN_TOUCH
+    } else {
+        pointer_id
     }
 }
 
 /// Whether the touch with this id (as in `Touch::id`) is a pen (stylus or its eraser end).
 pub fn touch_is_pen(id: u64) -> bool {
-    TOUCH_IS_PEN.get(id as usize).map(|s| s.load(Ordering::Relaxed)).unwrap_or(false)
+    id & PEN_TOUCH != 0
 }
 
 /// Whether a pen has touched the screen since the app started.
 pub fn pen_seen() -> bool {
     PEN_SEEN.load(Ordering::Relaxed)
+}
+
+/// Ctrl+V (or Shift+Insert) on a keyboard: counted here, as the window code pastes only from its
+/// own clipboard and Android's has to be read by the app.
+pub(crate) fn note_paste_key() {
+    PASTE_KEYS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many times Ctrl+V was pressed since the last call.
+pub fn take_paste_keys() -> u32 {
+    PASTE_KEYS.swap(0, Ordering::Relaxed)
 }

@@ -5,7 +5,10 @@ page: copy it to the phone or tablet and open it (allow "install unknown apps" w
 
 One finger writes with the current tool, two fingers scroll between pages and pinch to zoom. With
 an active pen, "Pen only" (••• menu) lets only the pen write: fingers scroll and zoom, and a
-hand resting on the screen does nothing.
+hand resting on the screen does nothing. In that mode a finger tap on a line, a shape or a picture
+selects it (pull its handles to change it, drag it to move it, tap again to pick what's under it),
+and touching and holding an empty spot gives Paste and Select all. A hardware keyboard works as on
+a computer: Ctrl+C, X, V, Z, Y, A, D, Delete, and keys held down repeat.
 
 On an e-ink tablet the app turns on "E-ink screen" (••• menu) by itself: no animations or
 shadows, crisp ink, and the screen is drawn again only when something changes, with one clean
@@ -18,6 +21,14 @@ for Pen Notes in the E-Ink Center. To see what the app found, run
 
     sh android/build-apk.sh        # makes dist/PenNotes.apk
     sh android/emulator.sh         # opens it in the Android emulator (see the script for setup)
+    python3 android/ui-test.py     # taps, strokes and keys on the emulator, checked on screenshots
+
+`ui-test.py` wipes the app's data on the emulator (never on a real device), then checks that a
+single pen tap picks a tool, shapes and lines snap clean, a finger tap selects a shape and its
+handles reshape it, the lasso takes a whole stroke, copy and paste work by touch and by keyboard,
+typing works and a held Delete key keeps deleting, and that the app sits idle without using the
+processor. Screenshots of each step go to `dist/ui-test/`. Run `adb root` first to include a held
+hardware Backspace.
 
 Needs the Android SDK (`ANDROID_HOME`) with a platform and build-tools, NDK 27 (`ANDROID_NDK_ROOT`,
 found by itself under `$ANDROID_HOME/ndk`), a Java JDK (`JAVA_HOME`), Rust with

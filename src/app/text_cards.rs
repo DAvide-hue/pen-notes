@@ -183,6 +183,7 @@ impl PenNotesApp {
                 .hint_text("Type here\u{2026}");
             let resp = ui.add(edit);
             crate::keyboard::note(ui.ctx(), &resp, &ed.text, crate::keyboard::Kind::Lines);
+            text_menu(&resp, &mut ed.text, false, false);
             if ed.focus {
                 resp.request_focus();
                 ed.focus = false;

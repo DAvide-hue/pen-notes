@@ -17,6 +17,7 @@ pub mod zip;
 pub mod shapes;
 pub mod scribble;
 pub mod tidy;
+pub mod touch_pointer;
 #[cfg(target_os = "android")]
 pub mod android_files;
 #[cfg(target_os = "android")]

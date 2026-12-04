@@ -50,7 +50,6 @@ impl PenNotesApp {
         self.nb_mut().pages[page].pictures.push(pic);
         let idx = self.nb().pages[page].pictures.len() - 1;
         self.selection = Some(Selection { page, strokes: vec![], pictures: vec![idx] });
-        self.pop_selection(now);
         self.tool = Tool::Lasso;
         self.chart_editor = Some(ChartEditor { page, pic: idx, before, is_new: true, drag: None });
         self.touch(now);
