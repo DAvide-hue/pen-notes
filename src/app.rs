@@ -686,6 +686,8 @@ impl PenNotesApp {
         }
         crate::ink::set_eink(app.lib.eink);
         setup_style(&cc.egui_ctx, app.lib.dark_mode);
+        #[cfg(target_os = "android")]
+        cc.egui_ctx.options_mut(|o| o.input_options.max_click_dist = crate::touch_pointer::TAP_SLOP);
         app
     }
 
@@ -1473,6 +1475,12 @@ impl PenNotesApp {
             self.fling = 0.0;
         }
 
+        // A finger that wasn't meant (a palm Android cancelled, a hand the pen came down beside):
+        // the line it was drawing goes.
+        if self.touch_pointer.take_dropped() && !pen_only && matches!(self.active, Some(Active::Ink { .. })) {
+            self.active = None;
+            self.last_pointer = None;
+        }
         // Typing in a text box: a press anywhere else on the page ends it, and does nothing else.
         let ptr = ptr.filter(|p| !crate::touch_pointer::is_away(*p));
         if covered {
@@ -4941,9 +4949,9 @@ impl eframe::App for PenNotesApp {
         self.save_if_needed(f64::MAX, true);
     }
 
-    /// Before each frame sees the screen's touches: which touch drives the pointer (the pen
-    /// always can, so a hand on the screen no longer swallows its taps on buttons), and Ctrl+V on
-    /// a keyboard pastes from Android's clipboard.
+    /// Before each frame sees the screen's touches: which touch drives the pointer (so a hand on
+    /// the screen no longer swallows taps on buttons, see `touch_pointer`), and Ctrl+V on a
+    /// keyboard pastes from Android's clipboard.
     #[allow(unused_variables)]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         #[cfg(target_os = "android")]
@@ -4954,13 +4962,11 @@ impl eframe::App for PenNotesApp {
                     raw_input.events.push(egui::Event::Paste(t.replace("\r\n", "\n")));
                 }
             }
-            // In "pen only" mode a finger on the page scrolls, selects and moves things: it
-            // leaves the pointer to the pen and to fingers on buttons and menus.
-            let pages_here = self.lib.pen_only && matches!(self.screen, Screen::Editor) && !ui_open(ctx);
-            let view = self.last_view;
+            let editor = matches!(self.screen, Screen::Editor);
             let mut tp = std::mem::take(&mut self.touch_pointer);
             let modifiers = ctx.input(|i| i.modifiers);
-            tp.route(&mut raw_input.events, modifiers, winit::platform::android::touch_is_pen, |p| pages_here && view.contains(p) && !self.overlay_blocks(p) && !ui_at(ctx, p));
+            let on_page = |p: Pos2| editor && !self.blocked_at(ctx, self.last_view, p);
+            tp.route(&mut raw_input.events, modifiers, winit::platform::android::touch_is_pen, self.lib.pen_only, on_page);
             self.touch_pointer = tp;
         }
     }

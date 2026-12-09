@@ -388,9 +388,16 @@ impl<T: 'static> EventLoop<T> {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
 
+                // Pen Notes: since Android 13 a lift flagged as cancelled is a touch Android took
+                // for a palm: it must not count as a tap (AMOTION_EVENT_FLAG_CANCELED).
+                const FLAG_CANCELED: u32 = 0x20;
+                let cancelled = motion_event.flags().0 & FLAG_CANCELED != 0;
                 let phase = match motion_event.action() {
                     MotionAction::Down | MotionAction::PointerDown => {
                         Some(event::TouchPhase::Started)
+                    },
+                    MotionAction::Up | MotionAction::PointerUp if cancelled => {
+                        Some(event::TouchPhase::Cancelled)
                     },
                     MotionAction::Up | MotionAction::PointerUp => Some(event::TouchPhase::Ended),
                     MotionAction::Move => Some(event::TouchPhase::Moved),
@@ -400,16 +407,15 @@ impl<T: 'static> EventLoop<T> {
                     },
                 };
                 if let Some(phase) = phase {
+                    // A move or a cancel is about every touch; the others about one.
+                    let every = matches!(motion_event.action(), MotionAction::Move | MotionAction::Cancel);
                     let pointers: Box<dyn Iterator<Item = android_activity::input::Pointer<'_>>> =
-                        match phase {
-                            event::TouchPhase::Started | event::TouchPhase::Ended => {
-                                Box::new(std::iter::once(
-                                    motion_event.pointer_at_index(motion_event.pointer_index()),
-                                ))
-                            },
-                            event::TouchPhase::Moved | event::TouchPhase::Cancelled => {
-                                Box::new(motion_event.pointers())
-                            },
+                        if every {
+                            Box::new(motion_event.pointers())
+                        } else {
+                            Box::new(std::iter::once(
+                                motion_event.pointer_at_index(motion_event.pointer_index()),
+                            ))
                         };
 
                     // Pen Notes: a pen reports its position more often than the screen is drawn,

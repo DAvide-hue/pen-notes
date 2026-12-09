@@ -1,16 +1,21 @@
 //! Which touch drives the pointer (taps on buttons, menus and dialogs) on a touch screen.
 //!
 //! The window code makes the first touch on the screen the pointer and ignores every other touch
-//! until that one lifts. A hand resting on the screen then holds the pointer, and the pen's taps
-//! on buttons went nowhere: the pen had to tap again and again. Here the pointer is worked out
-//! again from the touches of each frame:
-//! - the pen takes the pointer, even from a finger that has it;
-//! - in "pen only" mode a touch that comes down on the page leaves the pointer alone: the page
-//!   reads the pen's and the fingers' touches itself, and a press there would count as a tap
-//!   on whatever the touch makes (a text box it opens would lose its keyboard at once); a touch
-//!   on the toolbar, a menu or a dialog takes it (a finger only when nothing else has it);
-//! - a touch that Android cancels (a palm, a system gesture) lets go of the pointer without
-//!   counting as a tap.
+//! until that one lifts: a hand resting on the screen held the pointer, and the pen's taps on
+//! buttons went nowhere. Here the pointer is worked out again from each frame's touches:
+//! - the pen takes the pointer from anything;
+//! - a touch on a button, menu or dialog takes it from a finger that came down on the page,
+//!   whatever the screen says the touch is (a resting hand, or a pen reported as a finger);
+//! - in "pen only" mode a touch on the page leaves it alone: the page reads the touches itself,
+//!   and a press there would count as a tap on whatever the touch makes (a text box it opens
+//!   would lose its keyboard at once);
+//! - a touch that Android cancels (a palm, a system gesture) lets go without counting as a tap;
+//!   if it was a finger, what it drew should go ([`TouchPointer::take_dropped`]), and so should
+//!   what a finger on the page drew when the pen comes down beside it (a resting hand). A pen's
+//!   line always stays: the pen is never a palm.
+//!
+//! Otherwise the touch that has the pointer keeps it: a second finger in a list, or a hand
+//! landing while the pen draws.
 
 use egui::{Event, Modifiers, PointerButton, Pos2, TouchPhase, pos2};
 
@@ -23,19 +28,34 @@ pub fn is_away(p: Pos2) -> bool {
     p.x <= AWAY.x + 1.0 && p.y <= AWAY.y + 1.0
 }
 
+/// How far (in points) a tap may slide and still be a tap. Some pens touch the screen a
+/// moment before the tip lands and after it lifts, so their taps slide a little: past the
+/// window code's 6 points they were drags, and a button took several taps.
+pub const TAP_SLOP: f32 = 16.0;
+
+/// The touch that drives the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Owner {
+    id: u64,
+    pen: bool,
+    /// It came down on the page.
+    on_page: bool,
+}
+
 /// The touch that drives the pointer, from one frame to the next.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct TouchPointer {
-    /// The touch's id and whether it's a pen.
-    owner: Option<(u64, bool)>,
+    owner: Option<Owner>,
+    /// The touch that had the pointer wasn't meant (see [`Self::take_dropped`]).
+    dropped: bool,
 }
 
 impl TouchPointer {
     /// Makes the pointer events of a frame again from its touch events: the pointer events the
     /// window code makes from the first touch (they come right after it) are dropped; a mouse's
-    /// own pass through. `is_pen(id)` says whether a touch is a pen; `on_page(pos)` whether a
-    /// finger coming down there must leave the pointer alone.
-    pub fn route(&mut self, events: &mut Vec<Event>, modifiers: Modifiers, is_pen: impl Fn(u64) -> bool, on_page: impl Fn(Pos2) -> bool) {
+    /// own pass through. `is_pen(id)` says whether a touch is a pen, `on_page(pos)` whether a
+    /// place is on the page (not on a button, menu or dialog); `pen_only` is "pen only" mode.
+    pub fn route(&mut self, events: &mut Vec<Event>, modifiers: Modifiers, is_pen: impl Fn(u64) -> bool, pen_only: bool, on_page: impl Fn(Pos2) -> bool) {
         let old = std::mem::take(events);
         events.reserve(old.len() + 4);
         let mut after_touch = false;
@@ -44,7 +64,7 @@ impl TouchPointer {
                 Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone if after_touch => {}
                 Event::Touch { id, phase, pos, .. } => {
                     events.push(e);
-                    self.touch(events, id.0, phase, pos, is_pen(id.0), &on_page, modifiers);
+                    self.touch(events, id.0, phase, pos, is_pen(id.0), pen_only, &on_page, modifiers);
                     after_touch = true;
                 }
                 Event::WindowFocused(false) => {
@@ -63,36 +83,44 @@ impl TouchPointer {
         }
     }
 
+    /// Whether the finger that had the pointer turned out not to be meant since the last call:
+    /// Android cancelled it (a palm), or the pen came down while it was on the page (a resting
+    /// hand). What it was drawing should go, not stay.
+    pub fn take_dropped(&mut self) -> bool {
+        std::mem::take(&mut self.dropped)
+    }
+
     /// The touch that has the pointer now, if any.
     pub fn owner(&self) -> Option<u64> {
-        self.owner.map(|(id, _)| id)
+        self.owner.map(|o| o.id)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn touch(&mut self, events: &mut Vec<Event>, id: u64, phase: TouchPhase, pos: Pos2, pen: bool, on_page: &impl Fn(Pos2) -> bool, modifiers: Modifiers) {
-        let mine = self.owner.is_some_and(|(o, _)| o == id);
+    fn touch(&mut self, events: &mut Vec<Event>, id: u64, phase: TouchPhase, pos: Pos2, pen: bool, pen_only: bool, on_page: &impl Fn(Pos2) -> bool, modifiers: Modifiers) {
+        let mine = self.owner.is_some_and(|o| o.id == id);
         match phase {
-            TouchPhase::Start => match self.owner {
-                // The same touch again (its end got lost): a fresh press.
-                Some(_) if mine => {
+            TouchPhase::Start => {
+                if mine {
+                    // The same touch again: its lift got lost.
+                    self.owner = None;
                     let_go(events, modifiers);
-                    self.owner = Some((id, pen));
-                    press(events, pos, modifiers);
                 }
-                // The pen takes the pointer from a finger (a resting hand, say).
-                Some((_, false)) if pen && !on_page(pos) => {
-                    let_go(events, modifiers);
-                    self.owner = Some((id, pen));
-                    press(events, pos, modifiers);
-                }
-                Some(_) => {}
-                None => {
-                    if !on_page(pos) {
-                        self.owner = Some((id, pen));
-                        press(events, pos, modifiers);
+                let page = on_page(pos);
+                let takes = !(pen_only && page)
+                    && match self.owner {
+                        None => true,
+                        Some(o) => pen || (!o.pen && o.on_page && !page),
+                    };
+                if takes {
+                    if let Some(o) = self.owner {
+                        self.dropped |= pen && !o.pen && o.on_page;
+                        let_go(events, modifiers);
                     }
+                    self.owner = Some(Owner { id, pen, on_page: page });
+                    events.push(Event::PointerMoved(pos));
+                    events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers });
                 }
-            },
+            }
             TouchPhase::Move => {
                 if mine {
                     events.push(Event::PointerMoved(pos));
@@ -107,18 +135,14 @@ impl TouchPointer {
                 }
             }
             TouchPhase::Cancel => {
-                if mine {
+                if let Some(o) = self.owner.filter(|o| o.id == id) {
                     self.owner = None;
+                    self.dropped |= !o.pen;
                     let_go(events, modifiers);
                 }
             }
         }
     }
-}
-
-fn press(events: &mut Vec<Event>, pos: Pos2, modifiers: Modifiers) {
-    events.push(Event::PointerMoved(pos));
-    events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers });
 }
 
 /// Lets go of the pointer so that nothing counts it as a tap: it moves far away first.
@@ -177,8 +201,13 @@ mod tests {
             .collect()
     }
 
-    fn run(tp: &mut TouchPointer, mut events: Vec<Event>) -> Vec<Event> {
-        tp.route(&mut events, Modifiers::NONE, is_pen, on_page);
+    /// In "pen only" mode.
+    fn run(tp: &mut TouchPointer, events: Vec<Event>) -> Vec<Event> {
+        run_in(tp, events, true)
+    }
+
+    fn run_in(tp: &mut TouchPointer, mut events: Vec<Event>, pen_only: bool) -> Vec<Event> {
+        tp.route(&mut events, Modifiers::NONE, is_pen, pen_only, on_page);
         events
     }
 
@@ -260,6 +289,17 @@ mod tests {
         let out = run(&mut tp, window_code(0, TouchPhase::Cancel, 30.0, 30.0));
         assert_eq!(presses(&out), vec![(AWAY, false)]);
         assert_eq!(tp.owner(), None);
+        assert!(tp.take_dropped());
+        assert!(!tp.take_dropped());
+    }
+
+    #[test]
+    fn a_cancelled_pen_keeps_its_line() {
+        let mut tp = TouchPointer::default();
+        run_in(&mut tp, window_code(PEN, TouchPhase::Start, 400.0, 300.0), false);
+        let out = run_in(&mut tp, window_code(PEN, TouchPhase::Cancel, 400.0, 300.0), false);
+        assert_eq!(presses(&out), vec![(AWAY, false)]);
+        assert!(!tp.take_dropped());
     }
 
     #[test]
@@ -284,6 +324,42 @@ mod tests {
         assert_eq!(tp.owner(), Some(0));
         let out = run(&mut tp, window_code(0, TouchPhase::Move, 35.0, 30.0));
         assert!(out.iter().any(|e| *e == Event::PointerMoved(pos2(35.0, 30.0))));
+    }
+
+    #[test]
+    fn a_tap_on_a_button_takes_the_pointer_from_a_hand_on_the_page_whatever_it_is() {
+        // Not "pen only" mode (no pen seen yet, say): a hand lands on the page and draws…
+        let mut tp = TouchPointer::default();
+        let out = run_in(&mut tp, window_code(0, TouchPhase::Start, 400.0, 300.0), false);
+        assert_eq!(presses(&out), vec![(pos2(400.0, 300.0), true)]);
+        // …a second finger on the page leaves it be (the first one may be writing)…
+        let out = run_in(&mut tp, window_code(1, TouchPhase::Start, 500.0, 300.0), false);
+        assert!(presses(&out).is_empty());
+        // …but a tap on a button takes the pointer, even by a pen the screen calls a finger.
+        let mut ev = vec![touch(2, TouchPhase::Start, 20.0, 20.0)];
+        ev.push(touch(2, TouchPhase::End, 22.0, 20.0));
+        let out = run_in(&mut tp, ev, false);
+        assert_eq!(presses(&out), vec![(AWAY, false), (pos2(20.0, 20.0), true), (pos2(22.0, 20.0), false)]);
+        // The finger's line on the page stays (it may have been meant).
+        assert!(!tp.take_dropped());
+    }
+
+    #[test]
+    fn the_pen_keeps_the_pointer_while_it_writes() {
+        let mut tp = TouchPointer::default();
+        // The pen writes on the page (not "pen only" mode: through the pointer)…
+        run_in(&mut tp, window_code(PEN, TouchPhase::Start, 400.0, 300.0), false);
+        // …and the side of the hand brushes the toolbar: the line goes on.
+        let out = run_in(&mut tp, window_code(3, TouchPhase::Start, 20.0, 20.0), false);
+        assert!(presses(&out).is_empty());
+        assert_eq!(tp.owner(), Some(PEN));
+        // The pen also takes the pointer from a hand that came first, on the page too.
+        let mut tp = TouchPointer::default();
+        run_in(&mut tp, window_code(3, TouchPhase::Start, 500.0, 300.0), false);
+        let out = run_in(&mut tp, window_code(PEN, TouchPhase::Start, 400.0, 300.0), false);
+        assert_eq!(presses(&out), vec![(AWAY, false), (pos2(400.0, 300.0), true)]);
+        // What the hand drew goes.
+        assert!(tp.take_dropped());
     }
 
     #[test]

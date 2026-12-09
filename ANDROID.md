@@ -10,6 +10,10 @@ selects it (pull its handles to change it, drag it to move it, tap again to pick
 and touching and holding an empty spot gives Paste and Select all. A hardware keyboard works as on
 a computer: Ctrl+C, X, V, Z, Y, A, D, Delete, and keys held down repeat.
 
+Buttons take one tap even with a hand on the screen, and a tap may slide a little (16 points,
+about 2.5 mm) and still count: some pens, TCL's T-Pen for one, touch the screen a moment before
+the tip lands. A touch Android cancels as a palm leaves no ink.
+
 On an e-ink tablet the app turns on "E-ink screen" (••• menu) by itself: no animations or
 shadows, crisp ink, and the screen is drawn again only when something changes, with one clean
 refresh when you turn the page or change screen ("Refresh the screen" in the same menu does it by
@@ -24,7 +28,7 @@ for Pen Notes in the E-Ink Center. To see what the app found, run
     python3 android/ui-test.py     # taps, strokes and keys on the emulator, checked on screenshots
 
 `ui-test.py` wipes the app's data on the emulator (never on a real device), then checks that a
-single pen tap picks a tool, shapes and lines snap clean, a finger tap selects a shape and its
+single pen tap picks a tool (also one that slides a little), shapes and lines snap clean, a finger tap selects a shape and its
 handles reshape it, the lasso takes a whole stroke, copy and paste work by touch and by keyboard,
 typing works and a held Delete key keeps deleting, and that the app sits idle without using the
 processor. Screenshots of each step go to `dist/ui-test/`. Run `adb root` first to include a held

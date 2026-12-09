@@ -188,6 +188,14 @@ def main():
         time.sleep(0.5)
         got = picked_tool(Shot(f"02-tool-{tool}"))
         check(f"one stylus tap picks the {tool}", got == tool, f"picked: {got}")
+    # A pen tap that slides a little is still a tap (some pens, TCL's T-Pen say, touch the
+    # screen a moment before the tip lands): 24 px = 12 pt, past egui's own 6.
+    for tool in ["eraser", "pen"]:
+        x = TOOLS[tool]
+        sh(f"input stylus swipe {x - 12} {TOOL_Y - 3} {x + 12} {TOOL_Y + 3} 150")
+        time.sleep(0.5)
+        got = picked_tool(Shot(f"02-slide-{tool}"))
+        check(f"a stylus tap that slides 12 pt picks the {tool}", got == tool, f"picked: {got}")
 
     # A new blank page on the right.
     tap(*NEW_PAGE)
