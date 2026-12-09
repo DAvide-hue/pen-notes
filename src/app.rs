@@ -210,6 +210,10 @@ pub struct PenNotesApp {
     /// the screen. Only Android tells the pen and fingers apart.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     touch_pointer: crate::touch_pointer::TouchPointer,
+    /// Two or three fingers tapping together: undo, redo.
+    multi_tap: crate::multi_tap::MultiTap,
+    /// The pen is erasing with its eraser end or a side button: the tool to go back to after.
+    button_eraser: Option<Tool>,
     /// The ink of the pages in view, kept as triangles from one frame to the next.
     ink_cache: ink_cache::InkCache,
     /// When the e-ink screen was last given a clean refresh.
@@ -373,6 +377,8 @@ impl PenNotesApp {
             paste_menu: None,
             menu_rects: Vec::new(),
             touch_pointer: Default::default(),
+            multi_tap: Default::default(),
+            button_eraser: None,
             ink_cache: Default::default(),
             eink_refreshed: f64::MIN,
             tool: Tool::Pen,
@@ -1449,6 +1455,7 @@ impl PenNotesApp {
             self.show_toast_for("Pen found: from now on only the pen writes, and fingers scroll.", now, PEN_BANNER_SECS);
         }
         let pen_only = self.lib.pen_only && cfg!(target_os = "android");
+        self.finger_taps(&ctx, view, now, covered);
         if pen_only {
             self.pen_only_input(&ctx, view, now, dt, scale);
         }
@@ -1496,6 +1503,9 @@ impl PenNotesApp {
                 }
                 if self.active.is_none() {
                     self.last_pointer = Some(p);
+                    if let Some(id) = self.touch_pointer.owner() {
+                        self.erase_if_pen_erases(id);
+                    }
                     self.begin(p, view, now);
                 }
             }
@@ -1527,6 +1537,12 @@ impl PenNotesApp {
                 self.pen_lifted_at(p, view);
             }
             self.finish(now);
+        }
+        if !down && self.active.is_none() && self.pen_touch.is_none() {
+            // Back from the pen's eraser, also when it erased nothing (a tap on a page's ribbon).
+            if let Some(t) = self.button_eraser.take() {
+                self.tool = t;
+            }
         }
 
         // Laser pointer follows the pointer while it is down.
@@ -1732,6 +1748,7 @@ impl PenNotesApp {
                             }
                         }
                         self.last_pointer = Some(pos);
+                        self.erase_if_pen_erases(id);
                         self.begin(pos, view, now);
                     }
                     egui::TouchPhase::Move => {
@@ -1745,12 +1762,10 @@ impl PenNotesApp {
                     egui::TouchPhase::End | egui::TouchPhase::Cancel => {
                         if self.pen_touch == Some(id) {
                             self.pen_touch = None;
-                            if self.active.is_some() {
-                                if phase == egui::TouchPhase::End {
-                                    self.pen_lifted_at(pos, view);
-                                }
-                                self.finish(now);
+                            if phase == egui::TouchPhase::End && self.active.is_some() {
+                                self.pen_lifted_at(pos, view);
                             }
+                            self.finish(now);
                         }
                     }
                 }
@@ -2136,7 +2151,61 @@ impl PenNotesApp {
         }
     }
 
+    /// Ends what the pen, a finger or the mouse was doing, and goes back from the pen's eraser to
+    /// the tool before.
     fn finish(&mut self, now: f64) {
+        self.finish_active(now);
+        if let Some(t) = self.button_eraser.take() {
+            self.tool = t;
+        }
+    }
+
+    /// The pen came down with its eraser end, or with a side button held (TCL's T-Pen, Boox,
+    /// Samsung's S Pen): it erases until it lifts, then the tool goes back.
+    fn erase_if_pen_erases(&mut self, id: u64) {
+        if touch_is_eraser(id) && self.tool != Tool::Eraser {
+            self.button_eraser = Some(self.tool);
+            self.tool = Tool::Eraser;
+        }
+    }
+
+    /// Two fingers tapping the page together undo, three redo.
+    fn finger_taps(&mut self, ctx: &egui::Context, view: Rect, now: f64, covered: bool) {
+        let touches: Vec<(u64, egui::TouchPhase, Pos2)> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Touch { id, phase, pos, .. } => Some((id.0, *phase, *pos)),
+                    _ => None,
+                })
+                .collect()
+        });
+        for (id, phase, pos) in touches {
+            // Only Android tells a pen from a finger: elsewhere every touch is a finger.
+            if cfg!(target_os = "android") && !touch_is_finger(id) {
+                self.multi_tap.spoil();
+                continue;
+            }
+            let on_ui = phase == egui::TouchPhase::Start && (covered || self.blocked_at(ctx, view, pos));
+            let Some(g) = self.multi_tap.touch(id, phase, pos, now, on_ui) else { continue };
+            let redo = g == crate::multi_tap::Gesture::Redo;
+            let done = if redo { !self.redo.is_empty() } else { !self.undo.is_empty() };
+            // Whatever the fingers began (a scroll, a dot) is no change of its own.
+            if matches!(self.active, Some(Active::Pan { .. }) | Some(Active::Ink { .. })) && self.pen_touch.is_none() {
+                self.active = None;
+            }
+            self.undo_redo(redo, now);
+            let text = match (redo, done) {
+                (false, true) => "Undone",
+                (true, true) => "Redone",
+                (false, false) => "Nothing to undo",
+                (true, false) => "Nothing to redo",
+            };
+            self.show_toast_for(text, now, 1.2);
+        }
+    }
+
+    fn finish_active(&mut self, now: f64) {
         let Some(active) = self.active.take() else { return };
         self.last_pointer = None;
         match active {
@@ -2736,6 +2805,20 @@ impl PenNotesApp {
             if let Some(p) = ctx.pointer_hover_pos().filter(|p| view.contains(*p)) {
                 let r = (pen_width(self.eraser_step) * ERASER_RADIUS_FACTOR + ERASER_RADIUS_EXTRA) * self.scale_for(view);
                 painter.circle_stroke(p, r, egui::Stroke::new(1.2, if dark { Color32::from_gray(220) } else { Color32::from_gray(60) }));
+            }
+        }
+
+        // The pen held just above the page: where its ink will land.
+        if matches!(self.tool, Tool::Pen | Tool::Highlighter) && self.active.is_none() && pen_hovering() {
+            if let Some(p) = ctx.pointer_hover_pos().filter(|p| view.contains(*p)) {
+                let (c, w) = if self.tool == Tool::Pen {
+                    (self.pen_color, pen_width(self.pen_step))
+                } else {
+                    (self.hl_color, pen_width(self.hl_step) * HIGHLIGHTER_WIDTH_FACTOR)
+                };
+                let r = (w * self.scale_for(view) / 2.0).max(2.5);
+                painter.circle_filled(p, r, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 150));
+                painter.circle_stroke(p, r + 1.5, egui::Stroke::new(1.0, if dark { Color32::from_gray(220) } else { Color32::from_gray(60) }));
             }
         }
 
@@ -4962,6 +5045,9 @@ impl eframe::App for PenNotesApp {
                     raw_input.events.push(egui::Event::Paste(t.replace("\r\n", "\n")));
                 }
             }
+            // A pen held above the screen moves the pointer, except on e-ink (every move would
+            // redraw the screen).
+            winit::platform::android::set_pen_hover(!crate::ink::eink());
             let editor = matches!(self.screen, Screen::Editor);
             let mut tp = std::mem::take(&mut self.touch_pointer);
             let modifiers = ctx.input(|i| i.modifiers);
@@ -5409,6 +5495,31 @@ fn touch_is_finger(id: u64) -> bool {
     #[cfg(target_os = "android")]
     {
         !winit::platform::android::touch_is_pen(id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// Is this touch the pen come down to erase (its eraser end, or a side button held)?
+#[allow(unused_variables)]
+fn touch_is_eraser(id: u64) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        winit::platform::android::touch_is_eraser(id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// Is the pen held just above the screen (moving the pointer, as a mouse does)?
+fn pen_hovering() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        winit::platform::android::pen_hovering()
     }
     #[cfg(not(target_os = "android"))]
     {

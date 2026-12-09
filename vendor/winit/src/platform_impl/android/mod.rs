@@ -388,6 +388,36 @@ impl<T: 'static> EventLoop<T> {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
 
+                // Pen Notes: a pen held just above the screen moves the pointer, as a mouse does.
+                if matches!(
+                    motion_event.action(),
+                    MotionAction::HoverEnter | MotionAction::HoverMove | MotionAction::HoverExit
+                ) {
+                    let pointer = motion_event.pointer_at_index(0);
+                    if is_pen(pointer.tool_type()) && crate::platform::android::pen_hover_on() {
+                        let here = motion_event.action() != MotionAction::HoverExit;
+                        crate::platform::android::note_pen_hovering(here);
+                        let event = if here {
+                            event::WindowEvent::CursorMoved {
+                                device_id,
+                                position: PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ },
+                            }
+                        } else {
+                            event::WindowEvent::CursorLeft { device_id }
+                        };
+                        callback(event::Event::WindowEvent { window_id, event }, self.window_target());
+                    }
+                    return input_status;
+                }
+                // Pen Notes: a pen comes down to erase with its eraser end, or with a button on its
+                // side held.
+                let buttons = motion_event.button_state();
+                let erasing = |tool: android_activity::input::ToolType| {
+                    tool == android_activity::input::ToolType::Eraser
+                        || (is_pen(tool) && (buttons.stylus_primary() || buttons.stylus_secondary()))
+                };
+                let starting = matches!(motion_event.action(), MotionAction::Down | MotionAction::PointerDown);
+
                 // Pen Notes: since Android 13 a lift flagged as cancelled is a touch Android took
                 // for a palm: it must not count as a tap (AMOTION_EVENT_FLAG_CANCELED).
                 const FLAG_CANCELED: u32 = 0x20;
@@ -426,6 +456,7 @@ impl<T: 'static> EventLoop<T> {
                             let id = crate::platform::android::touch_id(
                                 pointer.pointer_id() as u64,
                                 is_pen(pointer.tool_type()),
+                                None,
                             );
                             for past in pointer.history() {
                                 let event = event::Event::WindowEvent {
@@ -453,6 +484,7 @@ impl<T: 'static> EventLoop<T> {
                         let id = crate::platform::android::touch_id(
                             pointer.pointer_id() as u64,
                             is_pen(pointer.tool_type()),
+                            starting.then(|| erasing(pointer.tool_type())),
                         );
                         let event = event::Event::WindowEvent {
                             window_id,

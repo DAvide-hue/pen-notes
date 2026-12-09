@@ -9,8 +9,9 @@ same notebook each time, so it refuses to run on anything but an emulator.
 
 Installs dist/PenNotes.apk first (unless --no-install). Screenshots of each step go to
 dist/ui-test/. Exit code 1 if a check fails. Only Python's standard library is needed.
-Holding a hardware keyboard's Backspace is tried only when adb runs as root (`adb root`, which
-the emulator allows): it needs the emulator's own keyboard device.
+Holding a hardware keyboard's Backspace, two- and three-finger taps and the pen's side button are
+tried only when adb runs as root (`adb root`, which the emulator allows): they need the
+emulator's own keyboard and touchscreen devices.
 """
 import math, os, struct, subprocess, sys, time, zlib
 
@@ -88,6 +89,45 @@ def stylus_path(pts, hold=0.0):
         cmd.append(f"sleep {hold}")
     cmd.append(f"input stylus motionevent UP {pts[-1][0]} {pts[-1][1]}")
     sh("; ".join(cmd))
+
+
+class Raw:
+    """The emulator's own touchscreen (needs root): several fingers at once, and a pen with its
+    side button, which `input` can't do."""
+
+    def __init__(self):
+        self.dev = ""
+        for block in sh("getevent -p").split("add device")[1:]:
+            if '"virtio_input_multi_touch_1"' in block:
+                self.dev = block.split(":", 1)[1].split()[0]
+        self.tid = 100
+
+    def ev(self, t, c, v):
+        return f"sendevent {self.dev} {t} {c} {v}"
+
+    def at(self, x, y):
+        return [self.ev(3, 53, round(x * 32767 / 2559)), self.ev(3, 54, round(y * 32767 / 1599))]
+
+    def lift(self, n):
+        cmds = [c for i in range(n) for c in (self.ev(3, 47, i), self.ev(3, 57, -1))]
+        self.tid += 10
+        return cmds + [self.ev(0, 0, 0)]
+
+    def fingers_tap(self, points):
+        """Fingers coming down together on these points and lifting at once."""
+        cmds = []
+        for i, (x, y) in enumerate(points):
+            cmds += [self.ev(3, 47, i), self.ev(3, 57, self.tid + i), self.ev(3, 55, 0)] + self.at(x, y) + [self.ev(3, 58, 600)]
+        sh("; ".join(cmds + [self.ev(0, 0, 0), "sleep 0.08"] + self.lift(len(points))))
+
+    def pen(self, pts, button=False):
+        """The pen along these points, with its side button held if `button`."""
+        cmds = [self.ev(1, 0x14B, 1)] if button else []
+        for k, (x, y) in enumerate(pts):
+            start = [self.ev(3, 57, self.tid), self.ev(3, 55, 1)] if k == 0 else []
+            cmds += [self.ev(3, 47, 0)] + start + self.at(x, y) + [self.ev(3, 58, 700), self.ev(0, 0, 0)]
+        cmds += self.lift(1)[:-1] + ([self.ev(1, 0x14B, 0)] if button else []) + [self.ev(0, 0, 0)]
+        sh("; ".join(cmds))
 
 
 def tap(x, y):
@@ -328,6 +368,35 @@ def main():
         print("SKIP holding a hardware Backspace (needs `adb root`)")
     stylus_tap(1000, 600)  # the pen elsewhere ends the typing
     time.sleep(1)
+
+    # Two fingers tapping undo, three redo; the pen with its side button held erases.
+    if sh("id -u").strip() == "0":
+        raw = Raw()
+        stylus_tap(TOOLS["pen"], TOOL_Y)
+        time.sleep(0.8)
+        area = (1550, 1270, 2350, 1335)
+        line = [(x, 1300) for x in range(1600, 2301, 50)]
+        before = Shot("24-before-line")
+        raw.pen(line)
+        time.sleep(0.8)
+        drawn = Shot("25-line")
+        check("a pen line through the touchscreen device", drawn.changed(before, *area, step=2) > 40)
+        raw.fingers_tap([(700, 700), (900, 700)])
+        time.sleep(1.6)
+        undone = Shot("26-two-finger-tap").changed(before, *area, step=2)
+        check("a two-finger tap undoes", undone < 10, f"{undone} changed samples left")
+        raw.fingers_tap([(700, 700), (850, 700), (1000, 700)])
+        time.sleep(1.6)
+        redone = Shot("27-three-finger-tap").changed(drawn, *area, step=2)
+        check("a three-finger tap redoes", redone < 10, f"{redone} samples differ from the line")
+        raw.pen(line, button=True)
+        time.sleep(0.8)
+        s = Shot("28-side-button")
+        left = s.changed(before, *area, step=2)
+        check("the pen with its side button held erases", left < 10, f"{left} changed samples left")
+        check("then the pen tool is back", picked_tool(s) == "pen", f"picked: {picked_tool(s)}")
+    else:
+        print("SKIP two- and three-finger taps and the pen's side button (need `adb root`)")
 
     # Idle: no redrawing in a loop, and no crash.
     time.sleep(3)

@@ -28,7 +28,7 @@ fn cards() -> [Card; 9] {
         Card {
             title: "Write and highlight",
             body: if cfg!(target_os = "android") {
-                "Choose a pen, a colour and a thickness in the toolbar. The highlighter never gets darker where it overlaps. Write with an active pen and Pen Notes notices: the pen writes, fingers scroll and zoom, a resting hand does nothing."
+                "Choose a pen, a colour and a thickness in the toolbar. The highlighter never gets darker where it overlaps. Write with an active pen and Pen Notes notices: the pen writes, fingers scroll and zoom, a resting hand does nothing. Hold the pen's side button to erase. Tap with two fingers to undo, three to redo."
             } else {
                 "Choose a pen, a colour and a thickness in the toolbar. The highlighter never gets darker where it overlaps. With a drawing tablet the pen's pressure shapes the line."
             },

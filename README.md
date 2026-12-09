@@ -26,6 +26,9 @@ account, no subscription, no ads, no tracking.
 - **Typed text**: pick the T tool, tap the page and type, with headings, bullets and to-do boxes.
   On Android the on-screen keyboard works fully (accents, suggestions, swipe typing, dictation).
 - "Pen only" on Android: the pen writes, fingers scroll and zoom, a resting hand does nothing.
+  The pen's side button (held) or its eraser end erases, and a pen held just above the screen
+  shows where its ink will land.
+- **Tap with two fingers to undo, three to redo**, on any touch screen.
 - **E-ink tablets** (Boox and others): recognised by themselves, with no animations or shadows,
   crisp ink and a clean refresh of the screen when the page changes.
 

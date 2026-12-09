@@ -188,23 +188,39 @@ pub mod activity {
 }
 
 // ---- Pen Notes addition: which touches come from a pen (stylus) -------------------------------
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Set in `Touch::id` when the touch is a pen (stylus or its eraser end): each touch event says
 /// itself what touched the screen, even when a finger takes the id a pen has just given up.
 pub const PEN_TOUCH: u64 = 1 << 40;
 
+/// Set in `Touch::id`, with [`PEN_TOUCH`], when the pen came down to erase: with its eraser end,
+/// or with a button on its side held (TCL's T-Pen, Boox, Samsung's S Pen).
+pub const PEN_ERASER: u64 = 1 << 41;
+
 static PEN_SEEN: AtomicBool = AtomicBool::new(false);
 static PASTE_KEYS: AtomicU32 = AtomicU32::new(0);
+/// Which of Android's pointer ids (one bit each) came down to erase.
+static ERASING: AtomicU64 = AtomicU64::new(0);
+static HOVER_ON: AtomicBool = AtomicBool::new(true);
+static PEN_HOVERING: AtomicBool = AtomicBool::new(false);
 
-/// The id a touch gets: Android's pointer id, with [`PEN_TOUCH`] for a pen.
-pub(crate) fn touch_id(pointer_id: u64, is_pen: bool) -> u64 {
-    if is_pen {
-        PEN_SEEN.store(true, Ordering::Relaxed);
-        pointer_id | PEN_TOUCH
-    } else {
-        pointer_id
+/// The id a touch gets: Android's pointer id, with [`PEN_TOUCH`] for a pen and [`PEN_ERASER`] if
+/// it erases. `starts_erasing` is given when the touch comes down: whether it erases then stays
+/// with it until it lifts, so its id doesn't change half-way (a button let go mid-line, say).
+pub(crate) fn touch_id(pointer_id: u64, is_pen: bool, starts_erasing: Option<bool>) -> u64 {
+    if !is_pen {
+        return pointer_id;
     }
+    PEN_SEEN.store(true, Ordering::Relaxed);
+    let bit = 1u64 << (pointer_id & 63);
+    match starts_erasing {
+        Some(true) => ERASING.fetch_or(bit, Ordering::Relaxed),
+        Some(false) => ERASING.fetch_and(!bit, Ordering::Relaxed),
+        None => 0,
+    };
+    let eraser = ERASING.load(Ordering::Relaxed) & bit != 0;
+    pointer_id | PEN_TOUCH | if eraser { PEN_ERASER } else { 0 }
 }
 
 /// Whether the touch with this id (as in `Touch::id`) is a pen (stylus or its eraser end).
@@ -212,9 +228,40 @@ pub fn touch_is_pen(id: u64) -> bool {
     id & PEN_TOUCH != 0
 }
 
-/// Whether a pen has touched the screen since the app started.
+/// Whether the touch with this id is a pen that came down to erase (see [`PEN_ERASER`]).
+pub fn touch_is_eraser(id: u64) -> bool {
+    id & PEN_ERASER != 0
+}
+
+/// Whether a pen has touched the screen, or hovered over it, since the app started.
 pub fn pen_seen() -> bool {
     PEN_SEEN.load(Ordering::Relaxed)
+}
+
+/// Whether a pen held just above the screen moves the pointer (as a mouse does: the window gets
+/// `CursorMoved`, and `CursorLeft` when the pen goes away). On by default; off on e-ink, where
+/// every move would redraw the screen.
+pub fn set_pen_hover(on: bool) {
+    HOVER_ON.store(on, Ordering::Relaxed);
+    if !on {
+        PEN_HOVERING.store(false, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn pen_hover_on() -> bool {
+    HOVER_ON.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_pen_hovering(hovering: bool) {
+    PEN_HOVERING.store(hovering, Ordering::Relaxed);
+    if hovering {
+        PEN_SEEN.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether the pointer is a pen held just above the screen now.
+pub fn pen_hovering() -> bool {
+    PEN_HOVERING.load(Ordering::Relaxed)
 }
 
 /// Ctrl+V (or Shift+Insert) on a keyboard: counted here, as the window code pastes only from its
