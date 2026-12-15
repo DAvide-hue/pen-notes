@@ -812,9 +812,7 @@ impl PenNotesApp {
         PAGE_H + PAGE_GAP
     }
     fn scale_for(&self, view: Rect) -> f32 {
-        let cols = self.cols() as f32;
-        let total_w = cols * PAGE_W + (cols - 1.0) * PAGE_GAP;
-        ((view.width() - 2.0 * VIEW_MARGIN) / total_w).max(0.05) * self.zoom
+        scale_of(self.cols(), view, self.zoom)
     }
     fn max_scroll(&self) -> f32 {
         ((self.rows() as f32 - 1.0) * self.stride()).max(0.0) + PAGE_H * 0.5
@@ -887,26 +885,39 @@ impl PenNotesApp {
     }
 
     /// The view's size or the number of pages side by side changed (the screen turned, the
-    /// window was resized, a filter was set): what was at the top of the view stays at the top
-    /// (the same page, at the same height on it), whatever the new size of the pages.
-    fn keep_place(&mut self, old_cols: usize, old_filtering: bool) {
-        let top = self.scroll_y;
-        let row = (top / self.stride()).floor().max(0.0);
-        let within = (top - row * self.stride()).min(PAGE_H);
-        // The page that was there, by the old way of showing pages.
-        let old_slot = row as usize * old_cols.max(1);
+    /// window was resized, a filter was set): the spot in the middle of the view (on the page
+    /// the top bar names) stays in the middle, whatever the new size of the pages. When only the
+    /// height changed, what was at the top stays at the top instead. While a text box is being
+    /// typed in, the box stays in view, high enough for the on-screen keyboard not to cover it.
+    fn keep_place(&mut self, old_view: Rect, old_cols: usize, old_filtering: bool, view: Rect) {
+        let cols = self.cols();
+        let same_width = (old_view.width() - view.width()).abs() < 0.5 && old_cols == cols;
+        // How far down the view the spot is kept.
+        let mut fy = if same_width { 0.0 } else { 0.5 };
+        let (old_slot, mut within) = spot_at(old_cols, old_view, self.zoom, vec2(self.scroll_x, self.scroll_y), fy);
         let n = self.nb().pages.len();
         let page = if old_filtering {
             self.nb().pages.iter().enumerate().filter(|(_, p)| p.flagged).nth(old_slot).map(|(i, _)| i)
         } else {
             Some(old_slot.min(n.saturating_sub(1)))
         };
-        let Some(page) = page.filter(|&p| p < n) else { return };
+        let Some(mut page) = page.filter(|&p| p < n) else { return };
+        let typing = self.text_editor.as_ref().and_then(|ed| Some((ed.page, self.nb().pages.get(ed.page)?.pictures.get(ed.pic)?.rect())));
+        if let Some((p, r)) = typing.filter(|&(p, _)| self.slot_of(p).is_some()) {
+            (page, within, fy) = (p, pos2(r.center().x, r.top()), 0.2);
+        }
         // Hidden now (only flagged pages are shown): the next page shown, from its top.
         let shown = (page..n).find(|&i| self.slot_of(i).is_some()).or_else(|| (0..page).rev().find(|&i| self.slot_of(i).is_some()));
         let Some(to) = shown else { return };
-        let row = (self.slot_of(to).unwrap_or(0) / self.cols()) as f32;
-        self.scroll_y = if to == page { row * self.stride() + within } else { row * self.stride() };
+        let slot = self.slot_of(to).unwrap_or(0);
+        if to != page {
+            self.scroll_y = (slot / cols) as f32 * self.stride();
+        } else {
+            // (The clamping in `canvas_input` keeps the pages in view.)
+            let scroll = scroll_to_spot(cols, view, self.zoom, slot, within, fy);
+            self.scroll_y = scroll.y.clamp(self.scroll_y.min(0.0), self.max_scroll().max(0.0));
+            self.scroll_x = scroll.x;
+        }
         self.glide = None;
         self.fling = 0.0;
     }
@@ -1390,7 +1401,7 @@ impl PenNotesApp {
         match self.place {
             Some((old_view, old_cols, old_filter)) if (old_view.size() - view.size()).length() > 0.5 || old_cols != cols || old_filter != filtering => {
                 self.cols_now = cols;
-                self.keep_place(old_cols, old_filter);
+                self.keep_place(old_view, old_cols, old_filter, view);
             }
             _ => self.cols_now = cols,
         }
@@ -1587,8 +1598,7 @@ impl PenNotesApp {
         let max = self.max_scroll();
         let min = -(view.height() / scale * 0.25);
         self.scroll_y = self.scroll_y.clamp(min, max);
-        let cols = self.cols() as f32;
-        let total_w = cols * PAGE_W + (cols - 1.0) * PAGE_GAP;
+        let total_w = row_width(self.cols());
         let spare = ((total_w * scale - view.width() + 2.0 * VIEW_MARGIN) / scale / 2.0).max(0.0);
         self.scroll_x = self.scroll_x.clamp(-spare, spare);
 
@@ -3402,10 +3412,14 @@ impl PenNotesApp {
         if two_rows {
             // Tools and as many colours as fit, then the tool's options below.
             let max_swatches = (((ui.available_width() - 470.0) / 32.0).floor().max(2.0)) as usize;
+            // Each row gets half the height: a row that took it all pushed the second one out
+            // of the bar, so the pen's kinds and sizes couldn't be reached on an upright tablet.
+            let band = ((ui.available_height() - 6.0) / 2.0).max(0.0);
             ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add_space(1.0);
                 let widest = tools_w + 34.0 + most_colours.min(max_swatches) as f32 * 30.0 + 40.0;
-                pill_row(ui, widest, dark, |ui| {
+                pill_row(ui, widest, band, dark, |ui| {
                     self.tool_buttons(ui);
                     ui.add_space(6.0);
                     separator_v(ui, dark);
@@ -3415,14 +3429,14 @@ impl PenNotesApp {
                 ui.add_space(5.0);
                 if self.options_width() > 0.0 {
                     let widest = self.options_width() + 20.0;
-                    pill_row(ui, widest, dark, |ui| self.tool_options(ui));
+                    pill_row(ui, widest, band, dark, |ui| self.tool_options(ui));
                 }
             });
             return;
         }
         let most_options = ALL_TOOLS.iter().map(|t| options_width_of(*t)).fold(0.0, f32::max);
         let widest = tools_w + 34.0 + most_colours as f32 * 30.0 + 40.0 + 34.0 + most_options + 20.0;
-        pill_row(ui, widest, dark, |ui| {
+        pill_row(ui, widest, ui.available_height(), dark, |ui| {
             self.tool_buttons(ui);
             ui.add_space(6.0);
             separator_v(ui, dark);
@@ -3614,6 +3628,9 @@ impl PenNotesApp {
 
         // Header: where we are (Notebooks › School › Maths) and the buttons.
         let t = Theme::of(dark);
+        let buttons_id = ui.scope_id().with("library-buttons-width");
+        let buttons_w: f32 = ctx.data(|d| d.get_temp(buttons_id)).unwrap_or(400.0);
+        let mut buttons_below = false;
         ui.add_space(22.0);
         ui.horizontal(|ui| {
             ui.add_space(20.0);
@@ -3656,24 +3673,26 @@ impl PenNotesApp {
                 } else {
                     egui::RichText::new(name).size(22.0).color(t.accent_text)
                 };
-                let r = ui.add(egui::Label::new(text).sense(Sense::click()));
+                let r = ui.add(egui::Label::new(egui::WidgetText::from(text)).truncate().sense(Sense::click()));
                 if !last && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     action = Some(LibAction::OpenFolder(id));
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(32.0);
-                if primary_button(ui, "+  New notebook").clicked() {
-                    action = Some(LibAction::NewNotebook);
-                }
-                if ui.button("+  New folder").clicked() {
-                    action = Some(LibAction::NewFolder);
-                }
-                if ui.button("Import").on_hover_text("Bring notes over from other apps: PDFs (GoodNotes, Notability, OneNote\u{2026}), Evernote, Google Keep, Word, Markdown, Xournal++\u{2026}").clicked() {
-                    action = Some(LibAction::Import);
-                }
-            });
+            // The buttons go on a row of their own when they don't fit next to the title (a
+            // tablet held upright, a narrow window).
+            buttons_below = ui.available_width() < buttons_w;
+            if !buttons_below {
+                let w = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| library_buttons(ui, &mut action)).inner;
+                ctx.data_mut(|d| d.insert_temp(buttons_id, w));
+            }
         });
+        if buttons_below {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let w = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| library_buttons(ui, &mut action)).inner;
+                ctx.data_mut(|d| d.insert_temp(buttons_id, w));
+            });
+        }
         // How much is here.
         {
             let nf = self.lib.folders.iter().filter(|f| f.parent == here).count();
@@ -5082,10 +5101,32 @@ fn options_width_of(tool: Tool) -> f32 {
 
 /// A floating pill in its row, placed as if it were `widest` wide and centred: whatever it holds,
 /// its left end stays in the same place.
-fn pill_row(ui: &mut Ui, widest: f32, dark: bool, add: impl FnOnce(&mut Ui)) {
+/// The buttons at the top of the library, laid out right to left. Returns how wide they are.
+fn library_buttons(ui: &mut Ui, action: &mut Option<LibAction>) -> f32 {
+    let end = 32.0;
+    ui.add_space(end);
+    let new_notebook = primary_button(ui, "+  New notebook");
+    let new_folder = ui.button("+  New folder");
+    let import = ui.button("Import").on_hover_text("Bring notes over from other apps: PDFs (GoodNotes, Notability, OneNote\u{2026}), Evernote, Google Keep, Word, Markdown, Xournal++\u{2026}");
+    if new_notebook.clicked() {
+        *action = Some(LibAction::NewNotebook);
+    }
+    if new_folder.clicked() {
+        *action = Some(LibAction::NewFolder);
+    }
+    if import.clicked() {
+        *action = Some(LibAction::Import);
+    }
+    new_notebook.rect.union(new_folder.rect).union(import.rect).width() + end + 8.0
+}
+
+/// A row of the toolbar, centred in a band `height` high.
+fn pill_row(ui: &mut Ui, widest: f32, height: f32, dark: bool, add: impl FnOnce(&mut Ui)) {
     let t = Theme::of(dark);
     let pad = ((ui.available_width() - widest) / 2.0).max(0.0);
-    ui.horizontal_centered(|ui| {
+    let band = vec2(ui.available_width(), height);
+    ui.allocate_ui_with_layout(band, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_height(height);
         ui.add_space(pad);
         egui::Frame::new()
             .fill(t.raised)
@@ -5131,11 +5172,46 @@ fn draw_ribbon_icon(p: &Painter, r: Rect, c: Color32) {
 }
 
 /// Where the page in `slot` (its place among the pages shown) is on screen.
+/// How wide a row of `cols` pages side by side is (page points).
+fn row_width(cols: usize) -> f32 {
+    let c = cols.max(1) as f32;
+    c * PAGE_W + (c - 1.0) * PAGE_GAP
+}
+
+/// Screen points per page point, with `cols` pages side by side filling the view's width.
+fn scale_of(cols: usize, view: Rect, zoom: f32) -> f32 {
+    ((view.width() - 2.0 * VIEW_MARGIN) / row_width(cols)).max(0.05) * zoom
+}
+
+/// The spot in the middle of the view, `fy` of the way down it (0: the top, 0.5: the middle),
+/// with the view scrolled by `scroll` (page points: across from the middle, down from the
+/// top): the slot of the page it's on, and where it is on that page.
+fn spot_at(cols: usize, view: Rect, zoom: f32, scroll: Vec2, fy: f32) -> (usize, Pos2) {
+    let cols = cols.max(1);
+    let (stride_x, stride_y) = (PAGE_W + PAGE_GAP, PAGE_H + PAGE_GAP);
+    let spot = pos2(row_width(cols) / 2.0 + scroll.x, scroll.y + (view.height() * fy - VIEW_MARGIN) / scale_of(cols, view, zoom));
+    let row = (spot.y / stride_y).floor().max(0.0);
+    let col = (spot.x / stride_x).floor().clamp(0.0, (cols - 1) as f32);
+    // (It may be in the gap after the page.)
+    let within = pos2(spot.x - col * stride_x, spot.y - row * stride_y);
+    (row as usize * cols + col as usize, within)
+}
+
+/// The scroll that puts the spot `within` the page in `slot` in the middle of the view, `fy` of
+/// the way down it: the other way round from `spot_at`.
+fn scroll_to_spot(cols: usize, view: Rect, zoom: f32, slot: usize, within: Pos2, fy: f32) -> Vec2 {
+    let cols = cols.max(1);
+    let (row, col) = ((slot / cols) as f32, (slot % cols) as f32);
+    vec2(
+        col * (PAGE_W + PAGE_GAP) + within.x - row_width(cols) / 2.0,
+        row * (PAGE_H + PAGE_GAP) + within.y - (view.height() * fy - VIEW_MARGIN) / scale_of(cols, view, zoom),
+    )
+}
+
 fn page_xf_free(cols: usize, scroll_y: f32, scroll_x: f32, zoom: f32, view: Rect, slot: usize) -> Xf {
     let cols = cols.max(1);
-    let c = cols as f32;
-    let total_w = c * PAGE_W + (c - 1.0) * PAGE_GAP;
-    let scale = ((view.width() - 2.0 * VIEW_MARGIN) / total_w).max(0.05) * zoom;
+    let total_w = row_width(cols);
+    let scale = scale_of(cols, view, zoom);
     let (row, col) = (slot / cols, slot % cols);
     let left = view.center().x - total_w * scale / 2.0 - scroll_x * scale;
     let x = left + col as f32 * (PAGE_W + PAGE_GAP) * scale;
@@ -5656,4 +5732,54 @@ fn draw_brush_sample(p: &Painter, r: Rect, b: Brush, ink: Color32) {
         }
     }
     variable_width_line(p, &pts, &widths, ink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The emulator's tablet held sideways, two pages side by side, and held upright, one page.
+    fn sideways() -> Rect {
+        Rect::from_min_size(pos2(168.0, 116.0), vec2(1112.0, 624.0))
+    }
+    fn upright() -> Rect {
+        Rect::from_min_size(pos2(168.0, 168.0), vec2(632.0, 1052.0))
+    }
+
+    #[test]
+    fn turning_the_tablet_keeps_the_pages_in_view_in_the_middle() {
+        // Sideways, scrolled to pages 3 and 4, with the bottom of pages 1 and 2 still at the top.
+        let scroll = vec2(0.0, PAGE_H + PAGE_GAP - 60.0);
+        let (slot, within) = spot_at(2, sideways(), 1.0, scroll, 0.5);
+        assert_eq!(slot, 2, "the middle of the view is on page 3");
+        // Upright: page 3 is in the middle, at the same spot on it…
+        let turned = scroll_to_spot(1, upright(), 1.0, slot, within, 0.5);
+        let (slot_now, within_now) = spot_at(1, upright(), 1.0, turned, 0.5);
+        assert_eq!(slot_now, 2);
+        assert!((within_now - within).length() < 0.01);
+        // …and turning back brings the same view back.
+        let back = scroll_to_spot(2, sideways(), 1.0, slot_now, within_now, 0.5);
+        assert!((back - scroll).length() < 0.01, "{back:?}");
+    }
+
+    #[test]
+    fn turning_a_zoomed_in_view_keeps_the_right_hand_page() {
+        // Zoomed in on the middle of page 4, the right-hand page of the second row.
+        let scroll = vec2((PAGE_W + PAGE_GAP) / 2.0, PAGE_H + PAGE_GAP + 300.0);
+        let (slot, within) = spot_at(2, sideways(), 2.0, scroll, 0.5);
+        assert_eq!(slot, 3);
+        assert!((within.x - PAGE_W / 2.0).abs() < 0.01);
+        let turned = scroll_to_spot(1, upright(), 2.0, slot, within, 0.5);
+        assert_eq!(spot_at(1, upright(), 2.0, turned, 0.5).0, 3);
+        assert!(turned.x.abs() < 0.01, "the middle of page 4 is in the middle of the view");
+    }
+
+    #[test]
+    fn the_top_of_the_view_stays_put_when_only_the_height_changes() {
+        let scroll = vec2(0.0, 1234.0);
+        let (slot, within) = spot_at(2, sideways(), 1.0, scroll, 0.0);
+        let taller = Rect::from_min_size(sideways().min, vec2(1112.0, 900.0));
+        let kept = scroll_to_spot(2, taller, 1.0, slot, within, 0.0);
+        assert!((kept - scroll).length() < 0.01, "{kept:?}");
+    }
 }
