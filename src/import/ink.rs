@@ -198,7 +198,7 @@ pub fn xournal(doc: &El, files: &HashMap<String, Vec<u8>>, pics: &mut Pics, prog
                         let w = (longest / 0.95 + 4.0).clamp(20.0, (PAGE_W - x).max(40.0));
                         let card = TextCard { text, size, color: color(el.attr("color").unwrap_or("black")) };
                         let h = crate::text::height(&card, w);
-                        pg.pictures.push(Picture { id: new_id(), x, y, w, h, diagram: None, text: Some(Box::new(card)) });
+                        pg.pictures.push(Picture { id: new_id(), x, y, w, h, diagram: None, text: Some(Box::new(card)), table: None });
                     }
                     "image" | "teximage" => {
                         let (l, t, r, b) = (num(el, "left", 0.0), num(el, "top", 0.0), num(el, "right", 0.0), num(el, "bottom", 0.0));

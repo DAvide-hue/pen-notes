@@ -85,6 +85,11 @@ fn page_content(nb: &Notebook, page: &Page, opts: PdfOptions, pic_names: &[Optio
     // Pictures under the ink; charts as lines and text.
     let chart_bg = if opts.background_color { nb.page_color } else { [0xFF, 0xFF, 0xFF, 0xFF] };
     for (pic, name) in page.pictures.iter().zip(pic_names) {
+        if let Some(t) = &pic.table {
+            let drawing = crate::sheet::render(t, pic.w, pic.h);
+            crate::diagram::pdf_ops(&mut s, &drawing, pic.x, pic.y, pic.w, pic.h, PAGE_H, None);
+            continue;
+        }
         if let Some(d) = &pic.diagram {
             let drawing = crate::diagram::render(d, pic.w, pic.h);
             crate::diagram::pdf_ops(&mut s, &drawing, pic.x, pic.y, pic.w, pic.h, PAGE_H, Some(chart_bg));
@@ -453,7 +458,7 @@ mod tests {
     fn sample_notebook_exports() {
         let lib = Library::sample();
         let mut nb = lib.notebooks[0].clone();
-        nb.pages[1].pictures.push(Picture { id: "t".into(), x: 330.0, y: 600.0, w: 200.0, h: 150.0, diagram: None, text: None });
+        nb.pages[1].pictures.push(Picture { id: "t".into(), x: 330.0, y: 600.0, w: 200.0, h: 150.0, diagram: None, text: None, table: None });
         let pdf = notebook_pdf(&nb, &[0, 1, 2], PdfOptions { background_color: true, background_pattern: true }, |_| {
             let (w, h) = (40, 30);
             let rgba = (0..w * h).flat_map(|i| [(i % 255) as u8, 120, 200, if i % 7 == 0 { 0 } else { 255 }]).collect();

@@ -63,7 +63,7 @@ impl PenNotesApp {
             }
             pg.strokes.push(s);
         }
-        let sel = Selection { page, strokes: (first..pg.strokes.len()).collect(), pictures: vec![] };
+        let sel = Selection { page, strokes: (first..pg.strokes.len()).collect(), pictures: vec![], joined: false };
         let start = chain.map(|c| c.2).unwrap_or(x);
         self.last_symbol = selection_bounds(&self.nb().pages[page], &sel).map(|b| (page, b, start));
         self.selection = Some(sel);

@@ -139,6 +139,69 @@ pub fn parse(bytes: &[u8]) -> Result<El, String> {
     root.children.into_iter().find_map(|n| if let Node::El(e) = n { Some(e) } else { None }).ok_or_else(|| "The file is empty.".to_owned())
 }
 
+/// One step through an XML document read as it goes (for files too big to hold as a tree).
+pub enum Step<'a> {
+    /// An element opens: its name without namespace prefix and its attributes (without
+    /// prefixes). An empty element (`<a/>`) opens and closes at once.
+    Open(&'a str, &'a [(String, String)]),
+    Close(&'a str),
+    Text(&'a str),
+}
+
+/// Reads an XML document step by step, calling `f` for each; `f` returns false to stop early.
+/// Lenient like [`parse`].
+pub fn stream(bytes: &[u8], mut f: impl FnMut(Step) -> bool) -> Result<(), String> {
+    let mut reader = quick_xml::Reader::from_reader(bytes);
+    {
+        let c = reader.config_mut();
+        c.check_end_names = false;
+        c.allow_unmatched_ends = true;
+        c.allow_dangling_amp = true;
+        c.trim_text_start = false;
+        c.trim_text_end = false;
+    }
+    let mut buf = Vec::new();
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    loop {
+        let ev = reader.read_event_into(&mut buf).map_err(|e| format!("The file isn't valid XML ({e})."))?;
+        let empty = matches!(ev, Event::Empty(_));
+        let go = match ev {
+            Event::Start(e) | Event::Empty(e) => {
+                attrs.clear();
+                for a in e.attributes().flatten() {
+                    #[allow(deprecated)]
+                    let v = a.unescape_value().map(|v| v.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
+                    attrs.push((local(a.key.as_ref()), v));
+                }
+                let name = local(e.name().as_ref());
+                f(Step::Open(&name, &attrs)) && (!empty || f(Step::Close(&name)))
+            }
+            Event::End(e) => f(Step::Close(&local(e.name().as_ref()))),
+            Event::Text(t) => {
+                let s = t.xml10_content().map(|c| c.into_owned()).unwrap_or_default();
+                s.is_empty() || f(Step::Text(&s))
+            }
+            Event::CData(t) => f(Step::Text(&String::from_utf8_lossy(&t.into_inner()))),
+            Event::GeneralRef(r) => {
+                let s = if r.is_char_ref() {
+                    r.resolve_char_ref().ok().flatten().map(|c| c.to_string()).unwrap_or_default()
+                } else {
+                    let name = r.decode().map(|n| n.into_owned()).unwrap_or_default();
+                    quick_xml::escape::resolve_predefined_entity(&name).map(str::to_owned).or_else(|| html_entity(&name).map(|c| c.to_string())).unwrap_or_default()
+                };
+                s.is_empty() || f(Step::Text(&s))
+            }
+            Event::Eof => break,
+            _ => true,
+        };
+        if !go {
+            break;
+        }
+        buf.clear();
+    }
+    Ok(())
+}
+
 /// The few named HTML characters notes use.
 fn html_entity(name: &str) -> Option<char> {
     Some(match name {

@@ -808,7 +808,7 @@ mod tests {
         strokes.extend(line(185.0, 225.0, &[3]));
         strokes.extend(line(60.0, 320.0, &[4, 4]));
         let mut p = page(strokes);
-        p.pictures.push(Picture { id: "x".into(), x: 300.0, y: 400.0, w: 120.0, h: 90.0, diagram: None, text: None });
+        p.pictures.push(Picture { id: "x".into(), x: 300.0, y: 400.0, w: 120.0, h: 90.0, diagram: None, text: None, table: None });
         let out = tidy(&p, Pattern::Lines).expect("tidied");
         // Moved up or down only, not turned or pushed sideways, and the word inside went with it.
         let i = label - 1;

@@ -84,6 +84,10 @@ struct Snap {
     size: Option<Vec2>,
     /// The pen has moved since the shape snapped.
     pulled: bool,
+    /// The clean shapes already on the page, and how near (page points) a line's end must come
+    /// to one to join it.
+    anchors: crate::shapes::Anchors,
+    reach: f32,
 }
 
 /// How long the pen must stay still, and how long the sketch takes to settle into the shape.
@@ -121,7 +125,9 @@ enum Active {
     Move { page: usize, last: Pos2, before: Page, start: Pos2, at: f64, moved: bool },
     /// Pulling a handle of the selection: the page before, the box the handle belongs to and the
     /// ink and pictures as they were, so the new shape is always worked out from the start.
-    Reshape { page: usize, before: Page, grip: Grip, bounds: Rect, strokes: Vec<(usize, Stroke)>, pictures: Vec<(usize, Picture)> },
+    /// `start`: where the handle was taken (page points); `turn`: how far it's turned now (the
+    /// turning handle).
+    Reshape { page: usize, before: Page, grip: Grip, bounds: Rect, strokes: Vec<(usize, Stroke)>, pictures: Vec<(usize, Picture)>, start: Pos2, turn: Option<f32> },
     /// Scrolling with the hand tool. `from`/`at`: where (screen) and when it was pressed; a tap
     /// that doesn't move selects what's there.
     Pan { from: Pos2, at: f64, moved: bool },
@@ -132,6 +138,9 @@ struct Selection {
     page: usize,
     strokes: Vec<usize>,
     pictures: Vec<usize>,
+    /// Shapes that meet, picked together with a tap: reshaped where they meet and by their
+    /// sides, so they stay joined.
+    joined: bool,
 }
 
 struct UndoEntry {
@@ -161,7 +170,7 @@ enum LibAction {
     Import,
 }
 
-/// The list of PDFs found on the device, to choose one to import.
+/// The list of PDFs (or spreadsheets) found on the device, to choose one to import.
 struct PdfPicker {
     target: crate::pdf_import::Target,
     files: Vec<(PathBuf, std::time::SystemTime)>,
@@ -169,7 +178,13 @@ struct PdfPicker {
     checked_at: f64,
     /// Android couldn't open its settings page: show how to get there by hand.
     settings_failed: bool,
+    /// Spreadsheets instead of PDFs.
+    sheets: bool,
 }
+
+/// A spreadsheet being read on a background thread: its name, where its pages go, and what
+/// comes back (the pages, whether it was cut short, how many sheets).
+type SheetJob = (String, crate::pdf_import::Target, std::sync::mpsc::Receiver<Result<(Vec<Page>, bool, usize), String>>);
 
 enum Confirm {
     DeleteFolder(String),
@@ -204,6 +219,9 @@ pub struct PenNotesApp {
     /// Where the page was touched and held with nothing there (page, page points): the Paste /
     /// Select all menu shows there.
     paste_menu: Option<(usize, Pos2)>,
+    /// Where a shape's end being drawn or dragged has just joined another shape (page, page
+    /// points): a ring shows there.
+    join_mark: Option<(usize, Pos2)>,
     /// Where the menus next to the selection are on screen (the pen doesn't write there).
     menu_rects: Vec<Rect>,
     /// Which touch drives the pointer (buttons, menus): the pen always can, even with a hand on
@@ -295,6 +313,7 @@ pub struct PenNotesApp {
     /// without the Mac's "Open" window).
     pdf_job: Option<crate::pdf_import::Job>,
     pdf_picker: Option<PdfPicker>,
+    sheet_job: Option<SheetJob>,
     /// The page area of the last frame (for finishing a drag).
     last_view: Rect,
     /// Imported PDF pages with their brightness inverted, for dark mode.
@@ -375,6 +394,7 @@ impl PenNotesApp {
             finger_down: HashMap::new(),
             finger_edit: None,
             paste_menu: None,
+            join_mark: None,
             menu_rects: Vec::new(),
             touch_pointer: Default::default(),
             multi_tap: Default::default(),
@@ -436,6 +456,7 @@ impl PenNotesApp {
             open_after_export: true,
             pdf_job: None,
             pdf_picker: None,
+            sheet_job: None,
             last_view: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
             textures_dark: HashMap::new(),
             tex_used: HashMap::new(),
@@ -477,7 +498,7 @@ impl PenNotesApp {
             // A sample picture so the screenshot shows dropped pictures too.
             let img = sample_picture();
             app.pictures_mem.insert("sample".into(), img);
-            app.lib.notebooks[0].pages[1].pictures.push(Picture { id: "sample".into(), x: 330.0, y: 600.0, w: 200.0, h: 150.0, diagram: None, text: None });
+            app.lib.notebooks[0].pages[1].pictures.push(Picture { id: "sample".into(), x: 330.0, y: 600.0, w: 200.0, h: 150.0, diagram: None, text: None, table: None });
         }
         // Screenshot test: import a PDF after page 1 of the first notebook.
         if app.screenshot.is_some() {
@@ -498,7 +519,7 @@ impl PenNotesApp {
             let mut nb = Notebook::new("Charts");
             nb.pattern = Pattern::Grid;
             nb.pages = vec![Page::default(), Page::default()];
-            let chart = |k: Kind, x: f32, y: f32, w: f32, h: f32| Picture { id: new_id(), x, y, w, h, diagram: Some(Box::new(Diagram::new(k))), text: None };
+            let chart = |k: Kind, x: f32, y: f32, w: f32, h: f32| Picture { id: new_id(), x, y, w, h, diagram: Some(Box::new(Diagram::new(k))), text: None, table: None };
             nb.pages[0].pictures = vec![
                 chart(Kind::Function, 20.0, 20.0, 270.0, 210.0),
                 chart(Kind::PoleZero, 305.0, 20.0, 270.0, 210.0),
@@ -513,7 +534,7 @@ impl PenNotesApp {
             }
             let mut ph = Diagram::new(Kind::Phase);
             ph.nullclines = true;
-            nb.pages[1].pictures = vec![Picture { id: new_id(), x: 20.0, y: 20.0, w: 555.0, h: 380.0, diagram: Some(Box::new(ph)), text: None }, chart(Kind::Nyquist, 20.0, 420.0, 290.0, 260.0)];
+            nb.pages[1].pictures = vec![Picture { id: new_id(), x: 20.0, y: 20.0, w: 555.0, h: 380.0, diagram: Some(Box::new(ph)), text: None, table: None }, chart(Kind::Nyquist, 20.0, 420.0, 290.0, 260.0)];
             app.lib.notebooks.insert(0, nb);
             app.lib.current = 0;
             // Two symbols drawn as ink: Σ and a little integral sign.
@@ -1027,7 +1048,7 @@ impl PenNotesApp {
         }
         #[cfg(not(file_dialogs))]
         {
-            self.pdf_picker = Some(PdfPicker { target, files: Vec::new(), has_access: false, checked_at: -100.0, settings_failed: false });
+            self.pdf_picker = Some(PdfPicker { target, files: Vec::new(), has_access: false, checked_at: -100.0, settings_failed: false, sheets: false });
         }
     }
 
@@ -1070,13 +1091,21 @@ impl PenNotesApp {
             // Fit the PDF page inside the A4 page, centred.
             let k = (PAGE_W / rp.w).min(PAGE_H / rp.h);
             let (w, h) = (rp.w * k, rp.h * k);
-            let bg = Picture { id, x: (PAGE_W - w) / 2.0, y: (PAGE_H - h) / 2.0, w, h, diagram: None, text: None };
+            let bg = Picture { id, x: (PAGE_W - w) / 2.0, y: (PAGE_H - h) / 2.0, w, h, diagram: None, text: None, table: None };
             pages.push(Page { background: Some(bg), ..Default::default() });
         }
         let n = pages.len();
-        match job.target {
+        if self.place_pages(&job.name, pages, job.target, now) {
+            self.show_toast(format!("Imported {n} page{} from \u{201c}{}\u{201d}", if n == 1 { "" } else { "s" }, job.name), now);
+        }
+    }
+
+    /// Imported pages put where they go: a new notebook (opened), or into a notebook after a
+    /// page. False when that notebook is gone.
+    fn place_pages(&mut self, name: &str, pages: Vec<Page>, target: crate::pdf_import::Target, now: f64) -> bool {
+        match target {
             crate::pdf_import::Target::NewNotebook { folder } => {
-                let mut nb = Notebook::new(&job.name);
+                let mut nb = Notebook::new(name);
                 nb.folder = folder;
                 nb.pages = pages;
                 self.lib.notebooks.push(nb);
@@ -1092,8 +1121,8 @@ impl PenNotesApp {
             }
             crate::pdf_import::Target::Insert { notebook, after } => {
                 let Some(idx) = self.lib.notebooks.iter().position(|nb| nb.id == notebook) else {
-                    self.show_toast("The notebook was deleted before the PDF was ready.", now);
-                    return;
+                    self.show_toast("The notebook was deleted before the pages were ready.", now);
+                    return false;
                 };
                 let at = (after + 1).min(self.lib.notebooks[idx].pages.len());
                 self.lib.notebooks[idx].pages.splice(at..at, pages);
@@ -1110,7 +1139,80 @@ impl PenNotesApp {
                 }
             }
         }
-        self.show_toast(format!("Imported {n} page{} from \u{201c}{}\u{201d}", if n == 1 { "" } else { "s" }, job.name), now);
+        true
+    }
+
+    // ------------------------------------------------------------------ spreadsheets
+
+    /// "Insert spreadsheet…": the computer's own Open window (Mac, Windows); elsewhere a list of
+    /// the spreadsheets on the device.
+    fn choose_spreadsheet(&mut self, target: crate::pdf_import::Target, now: f64) {
+        if self.sheet_job.is_some() {
+            self.show_toast("A spreadsheet is already being read. Wait for it to finish.", now);
+            return;
+        }
+        #[cfg(file_dialogs)]
+        {
+            let start = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+            let exts = ["xlsx", "xlsm", "ods", "csv", "tsv", "XLSX", "XLSM", "ODS", "CSV", "TSV"];
+            if let Some(path) = rfd::FileDialog::new().set_title("Insert a spreadsheet").add_filter("Spreadsheets", &exts).set_directory(start).pick_file() {
+                self.read_spreadsheet_file(&path, target, now);
+            }
+        }
+        #[cfg(not(file_dialogs))]
+        {
+            self.pdf_picker = Some(PdfPicker { target, files: Vec::new(), has_access: false, checked_at: -100.0, settings_failed: false, sheets: true });
+        }
+    }
+
+    fn read_spreadsheet_file(&mut self, path: &std::path::Path, target: crate::pdf_import::Target, now: f64) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match std::fs::read(path) {
+            Ok(bytes) => self.read_spreadsheet(name, bytes, target, now),
+            Err(e) => self.show_toast(format!("The spreadsheet couldn't be opened ({e})."), now),
+        }
+    }
+
+    /// Reads a spreadsheet's sheets into pages on a background thread.
+    fn read_spreadsheet(&mut self, name: String, bytes: Vec<u8>, target: crate::pdf_import::Target, now: f64) {
+        if self.sheet_job.is_some() {
+            self.show_toast("A spreadsheet is already being read. Wait for it to finish.", now);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let file = name.clone();
+        std::thread::spawn(move || {
+            let r = crate::sheet::read(&file, bytes).map(|sheets| {
+                let (pages, cut) = crate::sheet::pages(&sheets);
+                (pages, cut || sheets.iter().any(|s| s.cut), sheets.len())
+            });
+            let _ = tx.send(r);
+        });
+        self.sheet_job = Some((name, target, rx));
+    }
+
+    /// A spreadsheet's pages, once they're ready, go where they were meant to.
+    fn poll_sheet_job(&mut self, ctx: &egui::Context, now: f64) {
+        let Some((_, _, rx)) = &self.sheet_job else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("The spreadsheet couldn't be read.".to_owned()),
+        };
+        let Some((name, target, _)) = self.sheet_job.take() else { return };
+        match r {
+            Ok((pages, cut, sheets)) => {
+                let n = pages.len();
+                let title = crate::import::stem(&name);
+                if self.place_pages(&title, pages, target, now) {
+                    let from = if sheets > 1 { format!(" ({sheets} sheets)") } else { String::new() };
+                    let more = if cut { " \u{2014} it's very big, so only the beginning" } else { "" };
+                    self.show_toast_for(format!("Added {n} page{} from \u{201c}{title}\u{201d}{from}{more}", if n == 1 { "" } else { "s" }), now, if cut { 4.0 } else { 2.4 });
+                }
+            }
+            Err(e) => self.show_toast_for(format!("\u{201c}{name}\u{201d}: {e}"), now, 4.0),
+        }
     }
 
     /// A pill at the bottom of the window while a PDF is being imported.
@@ -1145,14 +1247,14 @@ impl PenNotesApp {
             {
                 picker.has_access = crate::android_files::has_access();
                 if picker.has_access {
-                    picker.files = crate::pdf_import::find_pdfs(&crate::android_files::pdf_folders());
+                    picker.files = if picker.sheets { find_spreadsheets(&crate::android_files::pdf_folders()) } else { crate::pdf_import::find_pdfs(&crate::android_files::pdf_folders()) };
                 }
             }
             #[cfg(not(target_os = "android"))]
             {
                 picker.has_access = true;
                 let roots: Vec<PathBuf> = [dirs::download_dir(), dirs::document_dir(), dirs::desktop_dir()].into_iter().flatten().collect();
-                picker.files = crate::pdf_import::find_pdfs(&roots);
+                picker.files = if picker.sheets { find_spreadsheets(&roots) } else { crate::pdf_import::find_pdfs(&roots) };
             }
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
@@ -1164,15 +1266,16 @@ impl PenNotesApp {
         let mut settings_failed = false;
         let modal = egui::Modal::new(egui::Id::new("pdf-picker")).show(ctx, |ui| {
             ui.set_width(460.0_f32.min(ctx.content_rect().width() - 60.0));
-            ui.heading("Import a PDF");
+            ui.heading(if picker.sheets { "Insert a spreadsheet" } else { "Import a PDF" });
             ui.add_space(2.0);
-            ui.label(egui::RichText::new(match picker.target {
-                crate::pdf_import::Target::NewNotebook { .. } => "The PDF becomes a new notebook; you can write on every page.",
-                crate::pdf_import::Target::Insert { .. } => "The PDF's pages are added after the page you're on.",
+            ui.label(egui::RichText::new(match (&picker.target, picker.sheets) {
+                (_, true) => "Every sheet becomes a table on pages after the page you're on, ready to write on. Excel (.xlsx), OpenDocument (.ods) and CSV files.",
+                (crate::pdf_import::Target::NewNotebook { .. }, false) => "The PDF becomes a new notebook; you can write on every page.",
+                (crate::pdf_import::Target::Insert { .. }, false) => "The PDF's pages are added after the page you're on.",
             }).color(t.dim));
             ui.add_space(10.0);
             if !picker.has_access {
-                ui.label("To list the PDFs on this tablet, Pen Notes needs permission to read your files.");
+                ui.label(if picker.sheets { "To list the spreadsheets on this tablet, Pen Notes needs permission to read your files." } else { "To list the PDFs on this tablet, Pen Notes needs permission to read your files." });
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("In the window that opens, turn on \u{201c}Allow access to manage all files\u{201d} for Pen Notes, then come back here.").color(t.dim));
                 ui.add_space(10.0);
@@ -1192,9 +1295,9 @@ impl PenNotesApp {
                     );
                 }
             } else if picker.files.is_empty() {
-                ui.label("No PDF files found in Download, Documents or Books.");
+                ui.label(if picker.sheets { "No spreadsheets found in Download, Documents or Books." } else { "No PDF files found in Download, Documents or Books." });
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Save or download the PDF there first (for example from Drive, Gmail or the browser).").color(t.dim));
+                ui.label(egui::RichText::new(if picker.sheets { "Save or download the file there first (for example from Drive, Gmail or the browser)." } else { "Save or download the PDF there first (for example from Drive, Gmail or the browser)." }).color(t.dim));
             } else {
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                     for (path, modified) in &picker.files {
@@ -1206,8 +1309,9 @@ impl PenNotesApp {
                             ui.painter().rect_filled(r, 10.0, t.hover);
                         }
                         let icon = Rect::from_min_size(r.min + vec2(10.0, 10.0), vec2(24.0, 32.0));
-                        ui.painter().rect_filled(icon, 4.0, Color32::from_rgb(0xD6, 0x45, 0x3D));
-                        ui.painter().text(icon.center(), Align2::CENTER_CENTER, "PDF", FontId::proportional(8.5), Color32::WHITE);
+                        let (tag, color) = if picker.sheets { ("XLS", Color32::from_rgb(0x1D, 0x7A, 0x46)) } else { ("PDF", Color32::from_rgb(0xD6, 0x45, 0x3D)) };
+                        ui.painter().rect_filled(icon, 4.0, color);
+                        ui.painter().text(icon.center(), Align2::CENTER_CENTER, tag, FontId::proportional(8.5), Color32::WHITE);
                         let clip = ui.painter().with_clip_rect(Rect::from_min_max(pos2(icon.right() + 12.0, r.top()), pos2(r.right() - 8.0, r.bottom())));
                         clip.text(pos2(icon.right() + 12.0, r.top() + 17.0), Align2::LEFT_CENTER, &name, FontId::proportional(14.5), t.fg);
                         clip.text(pos2(icon.right() + 12.0, r.top() + 36.0), Align2::LEFT_CENTER, format!("{folder}  ·  {}", ago(ms)), FontId::proportional(12.0), t.dim);
@@ -1226,7 +1330,11 @@ impl PenNotesApp {
             keep = false;
         }
         if let Some(path) = chosen {
-            self.import_pdf_file(&path, picker.target.clone(), now);
+            if picker.sheets {
+                self.read_spreadsheet_file(&path, picker.target.clone(), now);
+            } else {
+                self.import_pdf_file(&path, picker.target.clone(), now);
+            }
             keep = false;
         }
         if keep {
@@ -1276,6 +1384,19 @@ impl PenNotesApp {
             let path = file.path().to_path_buf();
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let kind = crate::import::kind_of(&name);
+            if kind == crate::import::FileKind::Spreadsheet {
+                // A spreadsheet's sheets go after the page it's dropped on.
+                let Ok(bytes) = file.bytes() else {
+                    refused += 1;
+                    continue;
+                };
+                let after = pointer
+                    .and_then(|p| self.page_at(view, p))
+                    .unwrap_or_else(|| self.current_page(view).min(self.nb().pages.len() - 1));
+                let target = crate::pdf_import::Target::Insert { notebook: self.nb().id.clone(), after };
+                self.read_spreadsheet(name.clone(), bytes.to_vec(), target, now);
+                continue;
+            }
             if path.is_dir() || !matches!(kind, crate::import::FileKind::Pdf | crate::import::FileKind::Picture | crate::import::FileKind::Unknown | crate::import::FileKind::Quiet) {
                 if path.is_absolute() && path.exists() {
                     others.push(path);
@@ -1333,10 +1454,10 @@ impl PenNotesApp {
             }
             self.pictures_mem.insert(id.clone(), img);
             let before = self.nb().pages[page].clone();
-            self.nb_mut().pages[page].pictures.push(Picture { id, x, y, w, h, diagram: None, text: None });
+            self.nb_mut().pages[page].pictures.push(Picture { id, x, y, w, h, diagram: None, text: None, table: None });
             self.push_undo(page, before);
             let idx = self.nb().pages[page].pictures.len() - 1;
-            self.selection = Some(Selection { page, strokes: vec![], pictures: vec![idx] });
+            self.selection = Some(Selection { page, strokes: vec![], pictures: vec![idx], joined: false });
             self.tool = Tool::Lasso;
             added += 1;
         }
@@ -1360,9 +1481,10 @@ impl PenNotesApp {
 
     // ------------------------------------------------------------------ editor input
 
-    /// Holding the pen still at the end of a sketch turns it into the shape it looks like.
+    /// Holding the pen still at the end of a sketch turns it into the shape it looks like,
+    /// joined to the shapes it starts or ends at.
     fn check_hold(&mut self, ctx: &egui::Context, now: f64) {
-        let Some(Active::Ink { stroke, still_t, still_at, tried, snap, .. }) = self.active.as_mut() else { return };
+        let Some(Active::Ink { page, stroke, still_t, tried, snap, .. }) = self.active.as_ref() else { return };
         if snap.is_some() || *tried {
             return;
         }
@@ -1371,13 +1493,18 @@ impl PenNotesApp {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(HOLD_TO_SNAP - held + 0.01));
             return;
         }
-        *tried = true;
+        let page = *page;
         let raw: Vec<Pos2> = stroke.points.iter().map(|p| pos2(p.x, p.y)).collect();
+        let anchors = self.nb().pages.get(page).map(|pg| editing::anchors_except(pg, &[])).unwrap_or_default();
+        let reach = editing::JOIN_REACH / self.scale_for(self.last_view).max(0.1);
+        let Some(Active::Ink { stroke, still_at, tried, snap, .. }) = self.active.as_mut() else { return };
+        *tried = true;
         let len: f32 = raw.windows(2).map(|w| (w[1] - w[0]).length()).sum();
         if len < 20.0 {
             return;
         }
         let Some((kind, shape)) = crate::shapes::recognize(&raw) else { return };
+        let shape = crate::shapes::join_shape(kind, &shape, &anchors, reach);
         let n = 64;
         let from = crate::shapes::resample(&raw, n);
         let to = crate::shapes::resample(&shape, n);
@@ -1386,7 +1513,7 @@ impl PenNotesApp {
         }
         stroke.points = shape.iter().map(|q| InkPoint { x: q.x, y: q.y, w: 1.0 }).collect();
         let pull = crate::shapes::Pull::new(kind, shape, *still_at);
-        *snap = Some(Box::new(Snap { from, to, at: now, pull, kind, size: None, pulled: false }));
+        *snap = Some(Box::new(Snap { from, to, at: now, pull, kind, size: None, pulled: false, anchors, reach }));
         ctx.request_repaint();
         self.show_toast_for(kind.name(), now, 1.2);
     }
@@ -1975,7 +2102,7 @@ impl PenNotesApp {
                 let pg = &self.nb().pages[page];
                 if let Some(i) = pg.pictures.iter().rposition(|pic| pic.rect().contains(q)) {
                     let before = pg.clone();
-                    self.selection = Some(Selection { page, strokes: vec![], pictures: vec![i] });
+                    self.selection = Some(Selection { page, strokes: vec![], pictures: vec![i], joined: false });
                     self.active = Some(Active::Move { page, last: q, before, start: q, at: now, moved: true });
                     return;
                 }
@@ -2023,6 +2150,7 @@ impl PenNotesApp {
         let mut move_by: Option<(usize, Vec2)> = None;
         let mut reshape_to: Option<(usize, Pos2)> = None;
         let mut first_pull: Option<usize> = None;
+        let mut ink_join: Option<Option<(usize, Pos2)>> = None;
         let Some(active) = self.active.as_mut() else { return };
         match active {
             Active::Pan { from, moved, .. } => {
@@ -2041,9 +2169,16 @@ impl PenNotesApp {
                     }
                     sn.pulled = true;
                     sn.at = f64::NEG_INFINITY; // done settling
-                    let (kind, pts, size) = sn.pull.at(q);
+                    let (kind, pts, mut size) = sn.pull.at(q);
+                    // A line's end joins a shape it comes near.
+                    let joined = crate::shapes::join_end(kind, &pts, &sn.anchors, sn.reach);
+                    let end = joined.last().copied().filter(|e| pts.last().is_some_and(|p| (*p - *e).length() > 1e-4));
+                    if let (Some(_), crate::shapes::ShapeKind::Line) = (end, kind) {
+                        size = Some(vec2((joined[1] - joined[0]).length(), 0.0));
+                    }
+                    ink_join = Some(end.map(|e| (*page, e)));
                     (sn.kind, sn.size) = (kind, size);
-                    stroke.points = pts.iter().map(|q| InkPoint { x: q.x, y: q.y, w: 1.0 }).collect();
+                    stroke.points = joined.iter().map(|q| InkPoint { x: q.x, y: q.y, w: 1.0 }).collect();
                 } else {
                     *pen = q;
                     if (q - *still_at).length() * xf.scale > 4.0 {
@@ -2127,6 +2262,9 @@ impl PenNotesApp {
         if first_pull.is_some() {
             // The shape's name and size now show next to the pen instead.
             self.toast = None;
+        }
+        if let Some(j) = ink_join {
+            self.join_mark = j;
         }
         if let Some((page, a, b)) = erase_seg {
             self.erase(page, a, b);
@@ -2218,6 +2356,7 @@ impl PenNotesApp {
     fn finish_active(&mut self, now: f64) {
         let Some(active) = self.active.take() else { return };
         self.last_pointer = None;
+        self.join_mark = None;
         match active {
             Active::Pan { from, at, moved } => {
                 if !moved && now - at < editing::LONG_PRESS {
@@ -2294,7 +2433,7 @@ impl PenNotesApp {
                     pictures = (0..pg.pictures.len()).filter(|&i| rect_in_polygon(pg.pictures[i].rect(), &pts)).collect();
                 }
                 if !strokes.is_empty() || !pictures.is_empty() {
-                    self.selection = Some(Selection { page, strokes, pictures });
+                    self.selection = Some(Selection { page, strokes, pictures, joined: false });
                 }
             }
             Active::Move { page, before, start, at, moved, .. } => {
@@ -2372,7 +2511,7 @@ impl PenNotesApp {
         let (ns, np) = (strokes.len(), pictures.len());
         tp.strokes.extend(strokes);
         tp.pictures.extend(pictures);
-        self.selection = Some(Selection { page: target, strokes: (s0..s0 + ns).collect(), pictures: (p0..p0 + np).collect() });
+        self.selection = Some(Selection { page: target, strokes: (s0..s0 + ns).collect(), pictures: (p0..p0 + np).collect(), joined: false });
         self.push_undo_pages(vec![(page, before.clone()), (target, target_before)]);
         self.touch(now);
         self.show_toast(format!("Moved to page {}", target + 1), now);
@@ -2572,10 +2711,10 @@ impl PenNotesApp {
         }
         self.pictures_mem.insert(id.clone(), img);
         let before = self.nb().pages[page].clone();
-        self.nb_mut().pages[page].pictures.push(Picture { id, x, y, w, h, diagram: None, text: None });
+        self.nb_mut().pages[page].pictures.push(Picture { id, x, y, w, h, diagram: None, text: None, table: None });
         self.push_undo(page, before);
         let idx = self.nb().pages[page].pictures.len() - 1;
-        self.selection = Some(Selection { page, strokes: vec![], pictures: vec![idx] });
+        self.selection = Some(Selection { page, strokes: vec![], pictures: vec![idx], joined: false });
         self.after_paste();
         self.touch(now);
         self.show_toast("Picture pasted. Drag it to move it, pull a corner to resize it.", now);
@@ -2784,6 +2923,7 @@ impl PenNotesApp {
 
         // The selection: its outline and handles.
         self.paint_selection(&painter, view);
+        self.paint_join_mark(&painter, view);
 
         // Laser pointer.
         if self.laser_mode == LaserMode::Trail {
@@ -2981,7 +3121,10 @@ impl PenNotesApp {
         }
         if let Some(bg) = self.lib.notebooks[nb_idx].pages[page].background.clone() {
             let r = xf.rect_to_screen(bg.rect());
-            if let Some(tex) = self.background_texture(ctx, &bg.id, dark) {
+            if let Some(dr) = self.table_drawing(&bg) {
+                // A spreadsheet's table, drawn from its cells.
+                crate::diagram::paint(painter, &dr, r.min, xf.scale, vec2(bg.w, bg.h), None, dark);
+            } else if let Some(tex) = self.background_texture(ctx, &bg.id, dark) {
                 painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
         }
@@ -2999,6 +3142,10 @@ impl PenNotesApp {
         for pic in &pics {
             let r = xf.rect_to_screen(pic.rect());
             if !painter.clip_rect().intersects(r) {
+                continue;
+            }
+            if let Some(dr) = self.table_drawing(pic) {
+                crate::diagram::paint(painter, &dr, r.min, xf.scale, vec2(pic.w, pic.h), Some(page_bg), dark);
                 continue;
             }
             if let Some(d) = pic.diagram.as_deref() {
@@ -3331,6 +3478,12 @@ impl PenNotesApp {
             let target = crate::pdf_import::Target::Insert { notebook: self.nb().id.clone(), after };
             ui.close();
             self.choose_pdf(target, now);
+        }
+        if ui.button("Insert spreadsheet…").clicked() {
+            let after = view.map(|v| self.current_page(v)).unwrap_or(0);
+            let target = crate::pdf_import::Target::Insert { notebook: self.nb().id.clone(), after };
+            ui.close();
+            self.choose_spreadsheet(target, now);
         }
         if ui.button("Export PDF…").clicked() {
             let cur = view.map(|v| self.current_page(v)).unwrap_or(0);
@@ -4851,7 +5004,7 @@ impl PenNotesApp {
             let page = 0;
             let strokes: Vec<usize> = (0..self.nb().pages[0].strokes.len()).filter(|&i| self.nb().pages[0].strokes[i].bounds().top() > 420.0).collect();
             let before = self.nb().pages[0].clone();
-            self.selection = Some(Selection { page, strokes: strokes.clone(), pictures: vec![] });
+            self.selection = Some(Selection { page, strokes: strokes.clone(), pictures: vec![], joined: false });
             let view = self.last_view;
             let d = (self.page_xf(view, 1).origin - self.page_xf(view, 0).origin) / self.page_xf(view, 0).scale;
             for &i in &strokes {
@@ -5017,6 +5170,7 @@ impl eframe::App for PenNotesApp {
         self.poll_import(&ctx, now);
         self.paint_import_progress(&ctx);
         self.poll_pdf_job(&ctx, now);
+        self.poll_sheet_job(&ctx, now);
         self.paint_pdf_progress(&ctx);
         self.watch_screen_change(now);
         self.free_unused_textures();
@@ -5217,6 +5371,11 @@ fn page_xf_free(cols: usize, scroll_y: f32, scroll_x: f32, zoom: f32, view: Rect
     let x = left + col as f32 * (PAGE_W + PAGE_GAP) * scale;
     let y = view.top() + VIEW_MARGIN + (row as f32 * (PAGE_H + PAGE_GAP) - scroll_y) * scale;
     Xf { origin: pos2(x, y), scale }
+}
+
+/// Spreadsheets in the usual places on this device, newest first.
+fn find_spreadsheets(roots: &[PathBuf]) -> Vec<(PathBuf, std::time::SystemTime)> {
+    crate::import::find_importable(roots).into_iter().filter(|(p, _)| p.is_file() && crate::sheet::is_spreadsheet(&p.to_string_lossy())).collect()
 }
 
 fn selection_bounds(pg: &Page, sel: &Selection) -> Option<Rect> {

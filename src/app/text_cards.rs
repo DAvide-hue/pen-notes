@@ -85,7 +85,7 @@ impl PenNotesApp {
         let w = PAGE_W - 36.0 - x;
         let y = (q.y - size * 0.7).clamp(4.0, PAGE_H - size * 2.0);
         let h = crate::text::height(&card, w);
-        let pic = Picture { id: new_id(), x, y, w, h, diagram: None, text: Some(Box::new(card)) };
+        let pic = Picture { id: new_id(), x, y, w, h, diagram: None, text: Some(Box::new(card)), table: None };
         self.nb_mut().pages[page].pictures.push(pic);
         let idx = self.nb().pages[page].pictures.len() - 1;
         self.selection = None;

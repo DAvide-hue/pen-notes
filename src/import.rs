@@ -9,6 +9,8 @@
 //!   be erased, moved and recoloured.
 //! - Evernote (.enex), Google Keep (Google Takeout), Word (.docx), OpenDocument (.odt), Markdown,
 //!   plain text and HTML: typed text on pages, with pictures and PDFs attached to the notes.
+//! - Spreadsheets (Excel .xlsx, OpenDocument .ods, CSV): every sheet as a table on its pages,
+//!   ready to write on (see [`crate::sheet`]).
 //! - Folders and ZIP archives of any of these: folders become Pen Notes folders.
 //!
 //! Files of apps that keep their format to themselves (GoodNotes, Notability, OneNote, Samsung
@@ -18,7 +20,7 @@
 //! and pictures go straight to disk, so even a large export doesn't need much memory.
 
 mod ink;
-mod notes;
+pub(crate) mod notes;
 mod svg;
 pub mod xml;
 
@@ -209,6 +211,8 @@ pub enum FileKind {
     Html,
     Word,
     OpenDocument,
+    /// Excel (.xlsx, .xlsm), OpenDocument (.ods), CSV and tab-separated text.
+    Spreadsheet,
     Zip,
     /// Left out without a word (system files, styles of exported web pages).
     Quiet,
@@ -235,6 +239,7 @@ pub fn kind_of(name: &str) -> FileKind {
         "html" | "htm" | "xhtml" => FileKind::Html,
         "docx" => FileKind::Word,
         "odt" => FileKind::OpenDocument,
+        "xlsx" | "xlsm" | "ods" | "csv" | "tsv" => FileKind::Spreadsheet,
         "zip" => FileKind::Zip,
         "css" | "js" | "map" | "ini" | "db" | "plist" | "woff" | "woff2" | "ttf" | "otf" | "ico" | "lnk" | "url" | "webloc" => FileKind::Quiet,
         "goodnotes" | "gnote" => FileKind::Closed("GoodNotes", "In GoodNotes, open it and choose Share \u{203a} Export \u{203a} PDF, then import the PDF."),
@@ -252,7 +257,8 @@ pub fn kind_of(name: &str) -> FileKind {
         "rnote" => FileKind::Closed("Rnote", "In Rnote, export the document as Xournal++ (.xopp) to keep the strokes editable, or as PDF."),
         "pages" | "key" | "numbers" => FileKind::Closed("Apple Pages, Keynote or Numbers", "Export it as PDF (or Pages as Word), then import that."),
         "doc" | "rtf" | "wpd" => FileKind::Closed("an older word processor", "Save it as Word (.docx) or PDF, then import that."),
-        "ppt" | "pptx" | "odp" | "xls" | "xlsx" | "ods" | "csv" => FileKind::Closed("a presentation or spreadsheet", "Save or export it as PDF, then import the PDF."),
+        "xls" | "xlsb" => FileKind::Closed("an older Excel file", "In Excel, choose File \u{203a} Save As \u{203a} Excel Workbook (.xlsx), then import that. (LibreOffice and Google Sheets can save it as .xlsx too.)"),
+        "ppt" | "pptx" | "odp" => FileKind::Closed("a presentation", "Save or export it as PDF, then import the PDF."),
         "heic" | "heif" | "webp" | "gif" | "bmp" | "tif" | "tiff" => FileKind::Closed("a picture format Pen Notes doesn't read", "Save or export it as PNG, JPEG or PDF, then import that."),
         _ => FileKind::Unknown,
     }
@@ -590,6 +596,22 @@ impl Importer {
                     return Err("The document is empty.".into());
                 }
             }
+            FileKind::Spreadsheet => {
+                let sheets = crate::sheet::read(&item.name, bytes)?;
+                let (pages, cut) = crate::sheet::pages(&sheets);
+                nb.pages = pages;
+                let cut = cut || sheets.iter().any(|s| s.cut);
+                if !nb.pages.is_empty() && (sheets.len() > 1 || cut) {
+                    let (n, name, k) = (nb.pages.len(), nb.name.clone(), sheets.len());
+                    self.emit(nb);
+                    return Ok(format!(
+                        "notebook \u{201c}{name}\u{201d}, {}, from {}{}",
+                        plural(n, "page"),
+                        plural(k, "sheet"),
+                        if cut { " \u{2014} it's very big, so only the beginning was imported" } else { "" }
+                    ));
+                }
+            }
             _ => return Err("Pen Notes doesn't know this kind of file.".into()),
         }
         if nb.pages.is_empty() {
@@ -720,7 +742,7 @@ pub fn text_pages(text: &str) -> Vec<Page> {
         .map(|t| {
             let card = TextCard::new(t);
             let h = crate::text::height(&card, w);
-            Page { pictures: vec![Picture { id: new_id(), x: MARGIN, y: MARGIN, w, h, diagram: None, text: Some(Box::new(card)) }], ..Default::default() }
+            Page { pictures: vec![Picture { id: new_id(), x: MARGIN, y: MARGIN, w, h, diagram: None, text: Some(Box::new(card)), table: None }], ..Default::default() }
         })
         .collect()
 }

@@ -1154,7 +1154,7 @@ fn layout(items: Vec<Item>, area: Rect, pics: &mut Pics) -> Vec<Page> {
                 let w = w.clamp(20.0, (PAGE_W - x).max(20.0));
                 let card = TextCard { text: text.clone(), size, color: *color };
                 let h = crate::text::height(&card, w);
-                pages[c].pictures.push(Picture { id: new_id(), x, y: y - size * 0.8, w, h, diagram: None, text: Some(Box::new(card)) });
+                pages[c].pictures.push(Picture { id: new_id(), x, y: y - size * 0.8, w, h, diagram: None, text: Some(Box::new(card)), table: None });
             }
             Item::Image { png, .. } => {
                 let b = bounds[i];

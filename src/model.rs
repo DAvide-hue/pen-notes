@@ -109,6 +109,10 @@ pub struct Picture {
     /// Typed text (notes brought over from other apps), instead of a picture file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Box<TextCard>>,
+    /// Part of a spreadsheet (an imported Excel, OpenDocument or CSV sheet), drawn from its
+    /// cells, instead of a picture file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<Box<crate::sheet::Table>>,
 }
 
 impl Picture {
@@ -117,10 +121,10 @@ impl Picture {
     }
     /// A picture file (not a chart or text drawn by Pen Notes).
     pub fn is_image(&self) -> bool {
-        self.diagram.is_none() && self.text.is_none()
+        self.diagram.is_none() && self.text.is_none() && self.table.is_none()
     }
     pub fn image(id: String, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { id, x, y, w, h, diagram: None, text: None }
+        Self { id, x, y, w, h, diagram: None, text: None, table: None }
     }
 }
 

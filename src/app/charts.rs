@@ -36,6 +36,27 @@ impl PenNotesApp {
         dr
     }
 
+    /// A spreadsheet's table drawn for its box (worked out once, then reused: imported tables
+    /// don't change).
+    pub(super) fn table_drawing(&mut self, pic: &Picture) -> Option<Arc<crate::diagram::Drawing>> {
+        use std::hash::{Hash, Hasher};
+        let t = pic.table.as_deref()?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ("table", &pic.id, &t.title, t.rows.len(), t.cols.len()).hash(&mut hasher);
+        pic.w.to_bits().hash(&mut hasher);
+        pic.h.to_bits().hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(dr) = self.diagram_cache.get(&key) {
+            return Some(dr.clone());
+        }
+        if self.diagram_cache.len() > 96 {
+            self.diagram_cache.clear();
+        }
+        let dr = Arc::new(crate::sheet::render(t, pic.w, pic.h));
+        self.diagram_cache.insert(key, dr.clone());
+        Some(dr)
+    }
+
     /// Put a new chart in the middle of the page in view and open its editor.
     pub(super) fn insert_chart(&mut self, kind: Kind, now: f64) {
         let view = self.last_view;
@@ -46,10 +67,10 @@ impl PenNotesApp {
         let x = (c.x - w / 2.0).clamp(10.0, (PAGE_W - w - 10.0).max(10.0));
         let y = (c.y - h / 2.0).clamp(10.0, (PAGE_H - h - 10.0).max(10.0));
         let before = self.nb().pages[page].clone();
-        let pic = Picture { id: new_id(), x, y, w, h, diagram: Some(Box::new(Diagram::new(kind))), text: None };
+        let pic = Picture { id: new_id(), x, y, w, h, diagram: Some(Box::new(Diagram::new(kind))), text: None, table: None };
         self.nb_mut().pages[page].pictures.push(pic);
         let idx = self.nb().pages[page].pictures.len() - 1;
-        self.selection = Some(Selection { page, strokes: vec![], pictures: vec![idx] });
+        self.selection = Some(Selection { page, strokes: vec![], pictures: vec![idx], joined: false });
         self.tool = Tool::Lasso;
         self.chart_editor = Some(ChartEditor { page, pic: idx, before, is_new: true, drag: None });
         self.touch(now);
@@ -61,7 +82,7 @@ impl PenNotesApp {
             return;
         }
         let before = self.nb().pages[page].clone();
-        self.selection = Some(Selection { page, strokes: vec![], pictures: vec![pic] });
+        self.selection = Some(Selection { page, strokes: vec![], pictures: vec![pic], joined: false });
         self.chart_editor = Some(ChartEditor { page, pic, before, is_new: false, drag: None });
     }
 

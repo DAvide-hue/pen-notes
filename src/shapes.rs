@@ -694,11 +694,34 @@ impl Pull {
 /// shapes as plain strokes, so this is worked out from the points).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Editable {
-    /// Points to pull one by one: a line's ends, the corners of a path, a triangle or polygon (or
-    /// a rectangle that's turned). For a closed shape the last point repeats the first.
+    /// Points to pull one by one: a line's ends, the corners of a path, a triangle or polygon.
+    /// For a closed shape the last point repeats the first.
     Points { vertices: Vec<usize>, closed: bool },
-    /// Stretched by its box: a level rectangle or square, an ellipse or circle.
-    Box,
+    /// Stretched by its box: a rectangle or square, an ellipse or circle. `u` is the direction
+    /// of the box's width, (1, 0) when the shape is level; a turned shape keeps its box turned.
+    Box { u: Vec2 },
+}
+
+/// Of a side's direction and the three at right angles to it, the one nearest to pointing
+/// right: the direction of a box's width. Exactly (1, 0) for a level box.
+fn width_axis(d: Vec2) -> Vec2 {
+    let d = d.normalized();
+    let u = [d, -d, vec2(-d.y, d.x), vec2(d.y, -d.x)].into_iter().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap_or(vec2(1.0, 0.0));
+    if u.y.abs() < 1e-4 { vec2(1.0, 0.0) } else { u }
+}
+
+/// The width direction of four corners that make a rectangle (right angles all round), at any
+/// angle.
+fn rectangle_axis(c: &[Pos2]) -> Option<Vec2> {
+    if c.len() != 4 {
+        return None;
+    }
+    let sides: Vec<Vec2> = (0..4).map(|i| c[(i + 1) % 4] - c[i]).collect();
+    let square = (0..4).all(|i| {
+        let (a, b) = (sides[i], sides[(i + 1) % 4]);
+        a.length() > 1e-3 && b.length() > 1e-3 && a.dot(b).abs() <= 0.02 * a.length() * b.length()
+    });
+    square.then(|| width_axis(sides[0]))
 }
 
 /// Whether these points are a clean shape that can be reshaped, and how.
@@ -716,12 +739,8 @@ pub fn editable(pts: &[Pos2]) -> Option<Editable> {
     let far_apart = |k: usize| (0..k).all(|i| (pts[i + 1] - pts[i]).length() >= 6.0);
     if (3..=8).contains(&distinct) && far_apart(n - 1) {
         if closed && distinct == 4 {
-            let level = (0..4).all(|i| {
-                let d = pts[i + 1] - pts[i];
-                d.x.abs() < 0.01 || d.y.abs() < 0.01
-            });
-            if level {
-                return Some(Editable::Box);
+            if let Some(u) = rectangle_axis(&pts[..4]) {
+                return Some(Editable::Box { u });
             }
         }
         return Some(Editable::Points { vertices: (0..distinct).collect(), closed });
@@ -739,10 +758,360 @@ pub fn editable(pts: &[Pos2]) -> Option<Editable> {
             })
             .fold(0.0f32, f32::max);
         if worst < 0.02 && a.min(b) > 1.0 {
-            return Some(Editable::Box);
+            // A circle has no direction of its own: its box stays level.
+            let round = (a - b).abs() < 0.03 * a.max(b);
+            return Some(Editable::Box { u: if round { vec2(1.0, 0.0) } else { width_axis(u) } });
         }
     }
     None
+}
+
+/// The corners of a shape made of straight sides (a line, a path, a polygon, a rectangle at
+/// any angle), and whether it's closed. Not for ellipses and handwriting.
+pub fn corners(pts: &[Pos2]) -> Option<(Vec<usize>, bool)> {
+    if pts.len() > 9 {
+        return None;
+    }
+    match editable(pts)? {
+        Editable::Points { vertices, closed } => Some((vertices, closed)),
+        Editable::Box { .. } if pts.len() == 5 => Some(((0..4).collect(), true)),
+        Editable::Box { .. } => None,
+    }
+}
+
+/// A point in the frame of a box turned by `u` (the direction of its width): how far along
+/// the width and along the height.
+pub fn to_frame(p: Pos2, u: Vec2) -> Pos2 {
+    pos2(p.x * u.x + p.y * u.y, p.y * u.x - p.x * u.y)
+}
+
+/// Back from a turned box's frame to the page.
+pub fn from_frame(l: Pos2, u: Vec2) -> Pos2 {
+    pos2(l.x * u.x - l.y * u.y, l.x * u.y + l.y * u.x)
+}
+
+/// The box around points, in the frame turned by `u`.
+pub fn frame_bounds(pts: &[Pos2], u: Vec2) -> egui::Rect {
+    bounds(&pts.iter().map(|p| to_frame(*p, u)).collect::<Vec<_>>())
+}
+
+/// The eight handles of box `r` of the frame turned by `u`, on the page (in the order of
+/// [`box_handles`]).
+pub fn frame_handles(r: egui::Rect, u: Vec2) -> [Pos2; 8] {
+    box_handles(r).map(|h| from_frame(h, u))
+}
+
+/// The four corners of box `r` of the frame turned by `u`, on the page.
+pub fn frame_corners(r: egui::Rect, u: Vec2) -> [Pos2; 4] {
+    [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].map(|c| from_frame(c, u))
+}
+
+/// The points stretched from box `from` to box `to`, both in the frame turned by `u`.
+pub fn stretch_in_frame(pts: &[Pos2], u: Vec2, from: egui::Rect, to: egui::Rect) -> Vec<Pos2> {
+    let local: Vec<Pos2> = pts.iter().map(|p| to_frame(*p, u)).collect();
+    stretch(&local, from, to).into_iter().map(|l| from_frame(l, u)).collect()
+}
+
+/// The points turned by `angle` (radians, clockwise on the page) round `c`.
+pub fn rotate_points(pts: &[Pos2], c: Pos2, angle: f32) -> Vec<Pos2> {
+    let (sin, cos) = angle.sin_cos();
+    pts.iter()
+        .map(|p| {
+            let d = *p - c;
+            c + vec2(d.x * cos - d.y * sin, d.x * sin + d.y * cos)
+        })
+        .collect()
+}
+
+/// How close (degrees) a turned shape must come to level or upright to settle there.
+const TURN_SNAP_DEG: f32 = 4.0;
+
+/// The turn for a handle dragged round by `raw` radians, settled so that `axis` (the direction,
+/// in radians, of the selection's longest straight side; 0 for handwriting) ends up level or
+/// upright when it comes within a few degrees of it.
+pub fn snap_turn(raw: f32, axis: f32) -> f32 {
+    let q = std::f32::consts::FRAC_PI_2;
+    let total = axis + raw;
+    let nearest = (total / q).round() * q;
+    if (total - nearest).abs() < TURN_SNAP_DEG.to_radians() { nearest - axis } else { raw }
+}
+
+/// Where new shapes and dragged ends join the clean shapes already on a page: their corners and
+/// ends, and their straight sides.
+#[derive(Clone, Debug, Default)]
+pub struct Anchors {
+    pub points: Vec<Pos2>,
+    pub sides: Vec<(Pos2, Pos2)>,
+}
+
+impl Anchors {
+    /// Adds a stroke's points, when it's a shape made of straight sides.
+    pub fn add(&mut self, pts: &[Pos2]) {
+        let Some((vs, closed)) = corners(pts) else { return };
+        self.points.extend(vs.iter().map(|&v| pts[v]));
+        for w in vs.windows(2) {
+            self.sides.push((pts[w[0]], pts[w[1]]));
+        }
+        if closed && vs.len() > 2 {
+            self.sides.push((pts[vs[vs.len() - 1]], pts[vs[0]]));
+        }
+    }
+
+    /// Where `p` joins: the nearest corner or end within `reach`, or else the nearest spot on a
+    /// side within `reach`.
+    pub fn snap(&self, p: Pos2, reach: f32) -> Option<Pos2> {
+        let nearest = |it: &mut dyn Iterator<Item = Pos2>| it.map(|q| (q, (q - p).length())).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(q, _)| q);
+        nearest(&mut self.points.iter().copied()).or_else(|| nearest(&mut self.sides.iter().map(|&(a, b)| closest_on_segment(p, a, b))))
+    }
+}
+
+/// The point of segment a–b nearest to `p`.
+pub fn closest_on_segment(p: Pos2, a: Pos2, b: Pos2) -> Pos2 {
+    let ab = b - a;
+    let l2 = ab.length_sq();
+    if l2 < 1e-9 {
+        return a;
+    }
+    a + ab * ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+}
+
+/// The points moved so that `from` lands on `to` while `fixed` stays put: turned and stretched
+/// round `fixed` (just moved along when `from` is `fixed`).
+fn swing(pts: &[Pos2], fixed: Pos2, from: Pos2, to: Pos2) -> Vec<Pos2> {
+    let (a, b) = (from - fixed, to - fixed);
+    if a.length() < 1.0 || b.length() < 1.0 {
+        return pts.iter().map(|p| *p + (to - from)).collect();
+    }
+    let k = b.length() / a.length();
+    let (sin, cos) = (b.y.atan2(b.x) - a.y.atan2(a.x)).sin_cos();
+    pts.iter()
+        .map(|p| {
+            let d = *p - fixed;
+            fixed + vec2(d.x * cos - d.y * sin, d.x * sin + d.y * cos) * k
+        })
+        .collect()
+}
+
+/// A shape that just snapped, joined to the shapes around it: a line's or path's ends go onto a
+/// nearby corner, end or side (with both ends near something, it's stretched between them); a
+/// closed shape moves so that its corner nearest to one meets it. Ellipses stay as they are.
+pub fn join_shape(kind: ShapeKind, pts: &[Pos2], anchors: &Anchors, reach: f32) -> Vec<Pos2> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    match kind {
+        ShapeKind::Circle | ShapeKind::Ellipse => pts.to_vec(),
+        ShapeKind::Line | ShapeKind::Path => {
+            let (a, b) = (pts[0], pts[pts.len() - 1]);
+            let ja = anchors.snap(a, reach);
+            let jb = anchors.snap(b, reach).filter(|q| ja.is_none_or(|j| (*q - j).length() > reach));
+            match (ja, jb) {
+                (Some(ja), Some(jb)) => {
+                    let moved: Vec<Pos2> = pts.iter().map(|p| *p + (ja - a)).collect();
+                    swing(&moved, ja, b + (ja - a), jb)
+                }
+                (Some(ja), None) => pts.iter().map(|p| *p + (ja - a)).collect(),
+                (None, Some(jb)) => pts.iter().map(|p| *p + (jb - b)).collect(),
+                (None, None) => pts.to_vec(),
+            }
+        }
+        _ => {
+            let n = pts.len();
+            let ring = if n > 3 && (pts[0] - pts[n - 1]).length() < 1e-3 { &pts[..n - 1] } else { pts };
+            let best = ring.iter().filter_map(|v| anchors.snap(*v, reach).map(|q| q - *v)).min_by(|a, b| a.length().total_cmp(&b.length()));
+            match best {
+                Some(d) => pts.iter().map(|p| *p + d).collect(),
+                None => pts.to_vec(),
+            }
+        }
+    }
+}
+
+/// A line or path being pulled by its end: the end joins a nearby corner, end or side, the
+/// start stays put.
+pub fn join_end(kind: ShapeKind, pts: &[Pos2], anchors: &Anchors, reach: f32) -> Vec<Pos2> {
+    if !matches!(kind, ShapeKind::Line | ShapeKind::Path) || pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let (a, b) = (pts[0], pts[pts.len() - 1]);
+    match anchors.snap(b, reach).filter(|q| (*q - a).length() > reach) {
+        Some(jb) => swing(pts, a, b, jb),
+        None => pts.to_vec(),
+    }
+}
+
+/// How near (page points) corners and ends must be to count as joined.
+pub const JOIN_TOL: f32 = 2.5;
+
+/// Clean shapes made of straight sides that meet (an end or corner on another's end, corner or
+/// side), taken as one drawing, the way they're reshaped together.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Joined {
+    /// Every corner and end, once: the (shape, point) pairs at that spot. Where shapes meet,
+    /// several.
+    pub joints: Vec<Vec<(usize, usize)>>,
+    /// The straight sides: (shape, point, next point).
+    pub sides: Vec<(usize, usize, usize)>,
+    /// A joint lying along a side of another shape: (joint, side, how far along it, 0–1).
+    pub on_side: Vec<(usize, usize, f32)>,
+    closed: Vec<bool>,
+}
+
+impl Joined {
+    /// `shapes`: the points of each stroke (those that aren't shapes made of straight sides are
+    /// left out).
+    pub fn new(shapes: &[Vec<Pos2>], tol: f32) -> Joined {
+        let mut verts: Vec<(usize, usize)> = Vec::new();
+        let mut closed = vec![false; shapes.len()];
+        let mut sides = Vec::new();
+        for (s, pts) in shapes.iter().enumerate() {
+            let Some((vs, c)) = corners(pts) else { continue };
+            closed[s] = c;
+            verts.extend(vs.iter().map(|&v| (s, v)));
+            sides.extend(vs.windows(2).map(|w| (s, w[0], w[1])));
+            if c && vs.len() > 2 {
+                sides.push((s, vs[vs.len() - 1], vs[0]));
+            }
+        }
+        let at = |(s, v): (usize, usize)| shapes[s][v];
+        // Corners of different shapes at the same spot are one joint.
+        let mut parent: Vec<usize> = (0..verts.len()).collect();
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        for i in 0..verts.len() {
+            for k in i + 1..verts.len() {
+                if verts[i].0 != verts[k].0 && (at(verts[i]) - at(verts[k])).length() <= tol {
+                    let (a, b) = (root(&mut parent, i), root(&mut parent, k));
+                    if a != b {
+                        parent[b.max(a)] = a.min(b);
+                    }
+                }
+            }
+        }
+        let mut joints: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut slot = vec![usize::MAX; verts.len()];
+        for i in 0..verts.len() {
+            let r = root(&mut parent, i);
+            if slot[r] == usize::MAX {
+                slot[r] = joints.len();
+                joints.push(Vec::new());
+            }
+            joints[slot[r]].push(verts[i]);
+        }
+        // Joints along another shape's side (a T): they stay on it.
+        let mut on_side = Vec::new();
+        for (k, members) in joints.iter().enumerate() {
+            let p = at(members[0]);
+            for (j, &(s, a, b)) in sides.iter().enumerate() {
+                if members.iter().any(|m| m.0 == s) {
+                    continue;
+                }
+                let (pa, pb) = (shapes[s][a], shapes[s][b]);
+                let ab = pb - pa;
+                if ab.length_sq() < 1e-6 {
+                    continue;
+                }
+                let t = (p - pa).dot(ab) / ab.length_sq();
+                if t > 0.0 && t < 1.0 && (p - (pa + ab * t)).length() <= tol {
+                    on_side.push((k, j, t));
+                    break;
+                }
+            }
+        }
+        Joined { joints, sides, on_side, closed }
+    }
+
+    /// Where joint `k` is.
+    pub fn joint_at(&self, shapes: &[Vec<Pos2>], k: usize) -> Pos2 {
+        let (s, v) = self.joints[k][0];
+        shapes[s][v]
+    }
+
+    /// The joint that point `v` of shape `s` belongs to.
+    pub fn joint_of(&self, s: usize, v: usize) -> Option<usize> {
+        self.joints.iter().position(|m| m.contains(&(s, v)))
+    }
+
+    /// Whether shape `s` is closed (a polygon or rectangle).
+    pub fn is_closed(&self, s: usize) -> bool {
+        self.closed.get(s).copied().unwrap_or(false)
+    }
+
+    /// The shapes joined to shape `s`, itself included, in order.
+    pub fn group_of(&self, s: usize) -> Vec<usize> {
+        let n = self.closed.len();
+        let mut links: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut link = |a: usize, b: usize| {
+            if a != b {
+                links[a].push(b);
+                links[b].push(a);
+            }
+        };
+        for m in &self.joints {
+            for w in m.windows(2) {
+                link(w[0].0, w[1].0);
+            }
+        }
+        for &(k, j, _) in &self.on_side {
+            link(self.joints[k][0].0, self.sides[j].0);
+        }
+        let mut seen = vec![false; n];
+        let mut todo = vec![s];
+        if s < n {
+            seen[s] = true;
+        }
+        while let Some(a) = todo.pop() {
+            for &b in links.get(a).map(|l| l.as_slice()).unwrap_or(&[]) {
+                if !seen[b] {
+                    seen[b] = true;
+                    todo.push(b);
+                }
+            }
+        }
+        (0..n).filter(|&i| seen[i]).collect()
+    }
+
+    /// The shapes with joints `to` moved: (joint, where it goes). Every corner at a moved
+    /// joint goes with it, so shapes stay joined; a joint lying along a side slides along it
+    /// (moved itself) or keeps its place along it (when the side moves).
+    pub fn moved(&self, shapes: &[Vec<Pos2>], to: &[(usize, Pos2)]) -> Vec<Vec<Pos2>> {
+        let start: Vec<Pos2> = (0..self.joints.len()).map(|k| self.joint_at(shapes, k)).collect();
+        let mut pos = start.clone();
+        let mut held = vec![false; pos.len()];
+        for &(k, q) in to {
+            if k < pos.len() {
+                pos[k] = q;
+                held[k] = true;
+            }
+        }
+        for _ in 0..3 {
+            for &(k, j, t) in &self.on_side {
+                let (s, a, b) = self.sides[j];
+                let (Some(ka), Some(kb)) = (self.joint_of(s, a), self.joint_of(s, b)) else { continue };
+                let (pa, pb) = (pos[ka], pos[kb]);
+                pos[k] = if held[k] { closest_on_segment(pos[k], pa, pb) } else { pa + (pb - pa) * t };
+            }
+        }
+        let mut out = shapes.to_vec();
+        for (k, members) in self.joints.iter().enumerate() {
+            if (pos[k] - start[k]).length() < 1e-5 {
+                continue;
+            }
+            for &(s, v) in members {
+                out[s][v] = pos[k];
+                let n = out[s].len();
+                if self.closed[s] && v == 0 && n > 1 {
+                    out[s][n - 1] = pos[k];
+                }
+            }
+        }
+        out
+    }
 }
 
 /// The points with vertex `i` moved to `to` (for a closed shape, its first and last point are
@@ -1341,13 +1710,19 @@ mod editing {
     fn clean_shapes_can_be_reshaped_and_handwriting_cannot() {
         // A line: its two ends.
         assert_eq!(editable(&[pos2(0.0, 0.0), pos2(100.0, 0.0)]), Some(Editable::Points { vertices: vec![0, 1], closed: false }));
-        // A level rectangle: by its box. A turned one: by its corners.
+        // A rectangle: by its box, level or turned (the box turns with it). Four corners that
+        // aren't at right angles: by its corners.
         let rect = [pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(100.0, 50.0), pos2(0.0, 50.0), pos2(0.0, 0.0)];
-        assert_eq!(editable(&rect), Some(Editable::Box));
+        assert_eq!(editable(&rect), Some(Editable::Box { u: vec2(1.0, 0.0) }));
         let turned = super::corpus::rotate(&rect, pos2(50.0, 25.0), 20.0);
         let mut turned = turned;
         turned[4] = turned[0];
-        assert_eq!(editable(&turned), Some(Editable::Points { vertices: vec![0, 1, 2, 3], closed: true }));
+        match editable(&turned) {
+            Some(Editable::Box { u }) => assert!((u.y.atan2(u.x).to_degrees().abs() - 20.0).abs() < 0.01, "{u:?}"),
+            other => panic!("{other:?}"),
+        }
+        let skewed = [pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(120.0, 50.0), pos2(0.0, 50.0), pos2(0.0, 0.0)];
+        assert_eq!(editable(&skewed), Some(Editable::Points { vertices: vec![0, 1, 2, 3], closed: true }));
         // A triangle and a path of straight pieces: by their corners.
         let tri = [pos2(0.0, 0.0), pos2(80.0, 10.0), pos2(30.0, 70.0), pos2(0.0, 0.0)];
         assert_eq!(editable(&tri), Some(Editable::Points { vertices: vec![0, 1, 2], closed: true }));
@@ -1359,7 +1734,7 @@ mod editing {
             (0..=80).map(|i| { let t = i as f32 / 80.0 * std::f32::consts::TAU; pos2(200.0 + 100.0 * t.cos(), 200.0 + 45.0 * t.sin()) }).collect(),
         ] {
             let (_, shape) = recognize(&raw).unwrap();
-            assert_eq!(editable(&shape), Some(Editable::Box));
+            assert_eq!(editable(&shape), Some(Editable::Box { u: vec2(1.0, 0.0) }));
         }
         // Handwriting is not a shape: many points close together, or a loop that isn't an ellipse.
         let ink: Vec<Pos2> = (0..60).map(|i| pos2(i as f32 * 1.5, (i as f32 * 0.4).sin() * 8.0)).collect();
@@ -1393,5 +1768,151 @@ mod editing {
         assert_eq!(moved[0], pos2(-10.0, -10.0));
         assert_eq!(moved[3], pos2(-10.0, -10.0));
         assert_eq!(&moved[1..3], &tri[1..3]);
+    }
+
+    fn near(a: Pos2, b: Pos2) -> bool {
+        (a - b).length() < 1e-3
+    }
+
+    #[test]
+    fn a_turned_box_is_pulled_along_its_own_sides() {
+        let rect = [pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(100.0, 50.0), pos2(0.0, 50.0), pos2(0.0, 0.0)];
+        let turned = rotate_points(&rect, pos2(50.0, 25.0), 30f32.to_radians());
+        let Some(Editable::Box { u }) = editable(&turned) else { panic!() };
+        // In its own frame it's 100 by 50 again.
+        let b = frame_bounds(&turned, u);
+        assert!((b.width() - 100.0).abs() < 1e-3 && (b.height() - 50.0).abs() < 1e-3);
+        let handles = frame_handles(b, u);
+        for (h, c) in handles.iter().take(4).zip(&turned[..4]) {
+            assert!(near(*h, *c), "{h:?} {c:?}");
+        }
+        // Its right side pulled out by 40 along the width: 140 by 50, still turned, the left
+        // side where it was.
+        let q = handles[5] + u * 40.0;
+        let nb = pull_box(b, 5, to_frame(q, u), 4.0);
+        let out = stretch_in_frame(&turned, u, b, nb);
+        let Some(Editable::Box { u: u2 }) = editable(&out) else { panic!() };
+        assert!(near(u2.to_pos2(), u.to_pos2()));
+        let b2 = frame_bounds(&out, u);
+        assert!((b2.width() - 140.0).abs() < 1e-3 && (b2.height() - 50.0).abs() < 1e-3);
+        assert!(near(out[0], turned[0]) && near(out[3], turned[3]));
+    }
+
+    #[test]
+    fn turning_settles_level_near_a_right_angle() {
+        let deg = |d: f32| d.to_radians();
+        // Handwriting: the turn itself settles on 0 or 90 degrees.
+        assert!((snap_turn(deg(2.5), 0.0)).abs() < 1e-6);
+        assert!((snap_turn(deg(88.0), 0.0) - deg(90.0)).abs() < 1e-6);
+        assert!((snap_turn(deg(30.0), 0.0) - deg(30.0)).abs() < 1e-6);
+        // A shape turned by 30 degrees comes back level when turned back by about 30.
+        assert!((snap_turn(deg(-28.0), deg(30.0)) - deg(-30.0)).abs() < 1e-6);
+        assert!((snap_turn(deg(-20.0), deg(30.0)) - deg(-20.0)).abs() < 1e-6);
+        // Turning round a point.
+        let p = rotate_points(&[pos2(10.0, 0.0)], pos2(0.0, 0.0), deg(90.0));
+        assert!(near(p[0], pos2(0.0, 10.0)));
+    }
+
+    fn anchors(shapes: &[&[Pos2]]) -> Anchors {
+        let mut a = Anchors::default();
+        for s in shapes {
+            a.add(s);
+        }
+        a
+    }
+
+    #[test]
+    fn a_new_line_joins_the_shapes_it_starts_or_ends_at() {
+        let upright = [pos2(100.0, 0.0), pos2(100.0, 100.0)];
+        let flat = [pos2(200.0, 50.0), pos2(400.0, 50.0)];
+        let a = anchors(&[&upright, &flat]);
+        // Drawn from near the foot of the upright line: it moves there, still level.
+        let line = [pos2(104.0, 103.0), pos2(250.0, 103.0)];
+        assert_eq!(join_shape(ShapeKind::Line, &line, &a, 6.0), vec![pos2(100.0, 100.0), pos2(246.0, 100.0)]);
+        // From near the side of the level line: onto it (a T).
+        let stem = [pos2(300.0, 54.0), pos2(300.0, 150.0)];
+        assert_eq!(join_shape(ShapeKind::Line, &stem, &a, 6.0), vec![pos2(300.0, 50.0), pos2(300.0, 146.0)]);
+        // Both ends near something: stretched between them.
+        let bridge = [pos2(103.0, 2.0), pos2(198.0, 52.0)];
+        let j = join_shape(ShapeKind::Line, &bridge, &a, 6.0);
+        assert!(near(j[0], pos2(100.0, 0.0)) && near(j[1], pos2(200.0, 50.0)), "{j:?}");
+        // Far from everything: as drawn. Circles never move.
+        let lone = [pos2(500.0, 500.0), pos2(600.0, 500.0)];
+        assert_eq!(join_shape(ShapeKind::Line, &lone, &a, 6.0), lone.to_vec());
+        let ring: Vec<Pos2> = (0..=40).map(|i| { let t = i as f32 / 40.0 * std::f32::consts::TAU; pos2(102.0 + 20.0 * t.cos(), 100.0 + 20.0 * t.sin()) }).collect();
+        assert_eq!(join_shape(ShapeKind::Circle, &ring, &a, 6.0), ring);
+        // A rectangle moves so its nearest corner meets the line's end.
+        let rect = [pos2(403.0, 53.0), pos2(480.0, 53.0), pos2(480.0, 120.0), pos2(403.0, 120.0), pos2(403.0, 53.0)];
+        let r = join_shape(ShapeKind::Rectangle, &rect, &a, 6.0);
+        assert!(near(r[0], pos2(400.0, 50.0)) && near(r[4], pos2(400.0, 50.0)) && near(r[2], pos2(477.0, 117.0)));
+        // Pulling a line's end: the end joins, the start stays.
+        let pulled = join_end(ShapeKind::Line, &[pos2(0.0, 200.0), pos2(97.0, 98.0)], &a, 6.0);
+        assert_eq!(pulled[0], pos2(0.0, 200.0));
+        assert!(near(pulled[1], pos2(100.0, 100.0)));
+        // Handwriting is no anchor.
+        let ink: Vec<Pos2> = (0..60).map(|i| pos2(i as f32 * 1.5, 300.0 + (i as f32 * 0.4).sin() * 8.0)).collect();
+        assert!(anchors(&[&ink]).points.is_empty());
+    }
+
+    /// The drawing of the joined shapes: a long level line, an upright line standing on its
+    /// left end, a stem hanging from its middle (a T) and a rectangle hanging from its right end.
+    fn drawing() -> Vec<Vec<Pos2>> {
+        vec![
+            vec![pos2(0.0, 100.0), pos2(300.0, 100.0)],
+            vec![pos2(0.0, 100.0), pos2(0.0, 0.0)],
+            vec![pos2(150.0, 100.0), pos2(150.0, 200.0)],
+            vec![pos2(250.0, 100.0), pos2(300.0, 100.0), pos2(300.0, 160.0), pos2(250.0, 160.0), pos2(250.0, 100.0)],
+            // Far away: not joined.
+            vec![pos2(500.0, 500.0), pos2(600.0, 500.0)],
+        ]
+    }
+
+    #[test]
+    fn shapes_that_meet_are_one_drawing() {
+        let d = drawing();
+        let j = Joined::new(&d, JOIN_TOL);
+        assert_eq!(j.group_of(2), vec![0, 1, 2, 3]);
+        assert_eq!(j.group_of(4), vec![4]);
+        // The level line's left end and the upright line's foot are one joint; so are its right
+        // end and the rectangle's corner.
+        let left = j.joint_of(0, 0).unwrap();
+        assert_eq!(j.joint_of(1, 0), Some(left));
+        assert_eq!(j.joint_of(0, 1), j.joint_of(3, 1));
+        // The stem and the rectangle's other top corner stand on the level line.
+        let stem = j.joint_of(2, 0).unwrap();
+        let corner = j.joint_of(3, 0).unwrap();
+        let on: Vec<usize> = j.on_side.iter().map(|o| o.0).collect();
+        assert!(on.contains(&stem) && on.contains(&corner));
+        // Sides: one per line, four for the rectangle.
+        assert_eq!(j.sides.len(), 1 + 1 + 1 + 4 + 1);
+    }
+
+    #[test]
+    fn moving_a_joint_keeps_the_shapes_joined() {
+        let d = drawing();
+        let j = Joined::new(&d, JOIN_TOL);
+        // The level line's left end goes up by 20: the upright line's foot goes with it, the
+        // stem keeps its place halfway along the line (it tilts with it).
+        let left = j.joint_of(0, 0).unwrap();
+        let out = j.moved(&d, &[(left, pos2(0.0, 80.0))]);
+        assert_eq!(out[0][0], pos2(0.0, 80.0));
+        assert_eq!(out[1][0], pos2(0.0, 80.0));
+        assert!(near(out[2][0], pos2(150.0, 90.0)), "{:?}", out[2][0]);
+        assert_eq!(out[2][1], pos2(150.0, 200.0));
+        assert_eq!(out[4], d[4]);
+        // The stem's foot dragged sideways (and off the line): it slides along the line.
+        let stem = j.joint_of(2, 0).unwrap();
+        let out = j.moved(&d, &[(stem, pos2(100.0, 130.0))]);
+        assert!(near(out[2][0], pos2(100.0, 100.0)));
+        assert_eq!(out[0], d[0]);
+        // The rectangle's bottom side moved down: both its corners go, it stays closed.
+        let (b0, b1) = (j.joint_of(3, 2).unwrap(), j.joint_of(3, 3).unwrap());
+        let out = j.moved(&d, &[(b0, pos2(300.0, 190.0)), (b1, pos2(250.0, 190.0))]);
+        assert_eq!(out[3], vec![pos2(250.0, 100.0), pos2(300.0, 100.0), pos2(300.0, 190.0), pos2(250.0, 190.0), pos2(250.0, 100.0)]);
+        // Moving the rectangle's top-left corner (on the line) moves the first point and the
+        // last one that closes it.
+        let tl = j.joint_of(3, 0).unwrap();
+        let out = j.moved(&d, &[(tl, pos2(220.0, 100.0))]);
+        assert_eq!((out[3][0], out[3][4]), (pos2(220.0, 100.0), pos2(220.0, 100.0)));
     }
 }

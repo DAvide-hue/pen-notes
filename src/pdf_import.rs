@@ -192,7 +192,7 @@ mod tests {
         let mut nb = Notebook::new("Charts");
         nb.pages = vec![Page::default()];
         for (k, y) in [(Kind::Bode, 20.0), (Kind::Phase, 420.0)] {
-            nb.pages[0].pictures.push(Picture { id: new_id(), x: 20.0, y, w: 555.0, h: 380.0, diagram: Some(Box::new(Diagram::new(k))), text: None });
+            nb.pages[0].pictures.push(Picture { id: new_id(), x: 20.0, y, w: 555.0, h: 380.0, diagram: Some(Box::new(Diagram::new(k))), text: None, table: None });
         }
         let opts = crate::pdf::PdfOptions { background_color: true, background_pattern: true };
         let bytes = crate::pdf::notebook_pdf(&nb, &[0], opts, |_| None);

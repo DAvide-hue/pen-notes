@@ -21,7 +21,13 @@ account, no subscription, no ads, no tracking.
   page to paste there. With a keyboard: Ctrl/Cmd+C, X, V, Z, Y (or Shift+Z), A, D and Delete.
 - **Hold to snap**: draw a line, circle, ellipse, triangle, rectangle or polygon and keep the pen
   still, and it becomes a clean shape. Keep holding and move to change its size or form (a circle becomes an
-  ellipse, a rectangle a square), with its size in centimetres next to the pen.
+  ellipse, a rectangle a square), with its size in centimetres next to the pen. A shape started
+  or ended at another one's corner or side joins it there.
+- **Shapes stay editable**: tap one to get its handles, pull a corner, a side or a line's end,
+  turn it with the round handle below it (it settles level near a right angle, with the angle
+  shown while turning). Shapes that meet are picked together as one drawing, with a handle on
+  every corner they share: pull one and everything joined there follows. Tap again to pick just
+  one of them.
 - Ruler and laser pointer.
 - **Typed text**: pick the T tool, tap the page and type, with headings, bullets and to-do boxes.
   On Android the on-screen keyboard works fully (accents, suggestions, swipe typing, dictation).
@@ -55,6 +61,12 @@ account, no subscription, no ads, no tracking.
   MyScript Notes / Nebo), pictures (long scrolls are cut into pages), Xournal++, InkML, Evernote
   (.enex), Google Keep (Takeout), Word, OpenDocument, Markdown, HTML, text and ZIP archives. For
   formats that are closed, the app says how to export them from the app that made them.
+- **Spreadsheets**: Excel (.xlsx), OpenDocument (.ods) and CSV files, from Import or "Insert
+  spreadsheet…" in the ••• menu: every sheet becomes a table to write on, the way a spreadsheet
+  app shows it (column letters, row numbers, grid, column widths, merged cells, hidden rows and
+  columns left out), with numbers, currencies, percentages and dates as formatted in the file. Big
+  sheets go on as many pages as they need; tables stay sharp at any zoom and go into exported PDFs
+  as text.
 - Optional sync between devices through your own Google Drive, by itself once it's set up (see
   [GOOGLE-DRIVE.md](GOOGLE-DRIVE.md)).
 

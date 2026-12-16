@@ -54,8 +54,9 @@ const GUIDES: [(&str, &str); 13] = [
 ];
 
 /// What Pen Notes reads, for the window.
-const FORMATS: [(&str, &str); 6] = [
+const FORMATS: [(&str, &str); 7] = [
     ("PDF", "every page becomes a page you can write on"),
+    ("Excel, OpenDocument and CSV spreadsheets", "every sheet becomes a table on its pages, to write on"),
     ("Pictures", "PNG and JPEG scans or photos of pages; a long one is cut into pages"),
     ("SVG drawings", "from MyScript Notes (Nebo), reMarkable, Inkscape and others; lines become ink you can edit"),
     ("Xournal++, InkML", "handwriting stays handwriting, every stroke editable"),
@@ -73,6 +74,7 @@ fn tag(kind: FileKind) -> (&'static str, Color32) {
         FileKind::Evernote => ("ENEX", Color32::from_rgb(0x1F, 0x8A, 0x4C)),
         FileKind::Zip => ("ZIP", Color32::from_rgb(0xB0, 0x7A, 0x2E)),
         FileKind::Word | FileKind::OpenDocument => ("DOC", Color32::from_rgb(0x24, 0x7F, 0xAE)),
+        FileKind::Spreadsheet => ("XLS", Color32::from_rgb(0x1D, 0x7A, 0x46)),
         _ => ("TXT", Color32::from_rgb(0x6E, 0x6E, 0x76)),
     }
 }
