@@ -36,7 +36,9 @@ account, no subscription, no ads, no tracking.
   shows where its ink will land.
 - **Tap with two fingers to undo, three to redo**, on any touch screen.
 - **E-ink tablets** (Boox and others): recognised by themselves, with no animations or shadows,
-  crisp ink and a clean refresh of the screen when the page changes.
+  crisp ink and a clean refresh of the screen when the page changes. On Boox and other tablets
+  that allow it, what you just wrote is redrawn cleanly a moment after the pen lifts, so the
+  fast refresh mode that keeps up with the pen leaves no ragged lines or shadows.
 
 **Pages**
 - Blank, lined, squared or dotted paper in several colours, one page or two side by side (two

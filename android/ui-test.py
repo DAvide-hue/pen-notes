@@ -9,8 +9,8 @@ same notebook each time, so it refuses to run on anything but an emulator.
 
 Installs dist/PenNotes.apk first (unless --no-install). Screenshots of each step go to
 dist/ui-test/. Exit code 1 if a check fails. Only Python's standard library is needed.
-Holding a hardware keyboard's Backspace, two- and three-finger taps and the pen's side button are
-tried only when adb runs as root (`adb root`, which the emulator allows): they need the
+Holding a hardware keyboard's Backspace, two- and three-finger taps, pinching and the pen's side
+button are tried only when adb runs as root (`adb root`, which the emulator allows): they need the
 emulator's own keyboard and touchscreen devices.
 """
 import math, os, struct, subprocess, sys, time, zlib
@@ -113,21 +113,35 @@ class Raw:
         self.tid += 10
         return cmds + [self.ev(0, 0, 0)]
 
-    def fingers_tap(self, points):
-        """Fingers coming down together on these points and lifting at once."""
+    def fingers_tap(self, points, run=True):
+        """Fingers coming down together on these points and lifting at once (or, with
+        run=False, the commands for it)."""
         cmds = []
         for i, (x, y) in enumerate(points):
             cmds += [self.ev(3, 47, i), self.ev(3, 57, self.tid + i), self.ev(3, 55, 0)] + self.at(x, y) + [self.ev(3, 58, 600)]
-        sh("; ".join(cmds + [self.ev(0, 0, 0), "sleep 0.08"] + self.lift(len(points))))
+        cmds += [self.ev(0, 0, 0), "sleep 0.08"] + self.lift(len(points))
+        return sh("; ".join(cmds)) if run else cmds
 
-    def pen(self, pts, button=False):
-        """The pen along these points, with its side button held if `button`."""
+    def pinch(self, cx, cy, r0, r1, steps=14):
+        """Two fingers side by side around (cx, cy), from r0 to r1 pixels from the middle."""
+        cmds = []
+        for k in range(steps + 1):
+            r = r0 + (r1 - r0) * k / steps
+            for i, x in enumerate((cx - r, cx + r)):
+                start = [self.ev(3, 57, self.tid + i), self.ev(3, 55, 0)] if k == 0 else []
+                cmds += [self.ev(3, 47, i)] + start + self.at(x, cy) + [self.ev(3, 58, 600)]
+            cmds += [self.ev(0, 0, 0), "sleep 0.02"]
+        sh("; ".join(cmds + self.lift(2)))
+
+    def pen(self, pts, button=False, then=()):
+        """The pen along these points, with its side button held if `button`; `then`: shell
+        commands run right after it lifts, with no pause."""
         cmds = [self.ev(1, 0x14B, 1)] if button else []
         for k, (x, y) in enumerate(pts):
             start = [self.ev(3, 57, self.tid), self.ev(3, 55, 1)] if k == 0 else []
             cmds += [self.ev(3, 47, 0)] + start + self.at(x, y) + [self.ev(3, 58, 700), self.ev(0, 0, 0)]
         cmds += self.lift(1)[:-1] + ([self.ev(1, 0x14B, 0)] if button else []) + [self.ev(0, 0, 0)]
-        sh("; ".join(cmds))
+        sh("; ".join(cmds + list(then)))
 
 
 def tap(x, y):
@@ -395,8 +409,38 @@ def main():
         left = s.changed(before, *area, step=2)
         check("the pen with its side button held erases", left < 10, f"{left} changed samples left")
         check("then the pen tool is back", picked_tool(s) == "pen", f"picked: {picked_tool(s)}")
+        # A hand resting on the screen while writing: fingers landing as the pen lifts neither
+        # undo with a two-finger tap nor scroll the page; a moment later they do again.
+        before = Shot("29a-before-palm")
+        raw.pen(line, then=raw.fingers_tap([(700, 700), (900, 700)], run=False))
+        time.sleep(1.2)
+        kept = Shot("29b-palm-tap").changed(before, *area, step=2)
+        check("a two-finger touch as the pen lifts doesn't undo the line", kept > 40, f"{kept} changed samples")
+        raw.pen([(x, 1250) for x in range(1600, 2301, 50)], then=["input touchscreen swipe 1000 900 1000 500 300"])
+        time.sleep(1.2)
+        s = Shot("29c-palm-swipe")
+        still = s.changed(before, *area, step=2)
+        check("a finger sliding as the pen lifts doesn't scroll", still > 40, f"{still} changed samples where the lines are")
+        sh("input touchscreen swipe 1000 900 1000 700 300")
+        time.sleep(1.2)
+        moved = Shot("29d-swipe-later").changed(s, 200, 300, 2500, 1450, step=8)
+        check("a moment later a finger scrolls again", moved > 100, f"{moved} changed samples")
+        sh("input touchscreen swipe 1000 700 1000 900 300")
+        time.sleep(1.2)
+        # Pinching zooms in "pen only" mode too (on since the first stylus tap), around the
+        # point between the fingers, and pinching back undoes it.
+        page = (200, 300, 2500, 1450)
+        before = Shot("29-before-pinch")
+        raw.pinch(900, 800, 80, 240)
+        time.sleep(0.8)
+        zoomed = Shot("30-pinched-out").changed(before, *page, step=8)
+        check("two fingers moving apart zoom in, in pen-only mode", zoomed > 300, f"{zoomed} changed samples")
+        raw.pinch(900, 800, 240, 80)
+        time.sleep(0.8)
+        back = Shot("31-pinched-in").changed(before, *page, step=8)
+        check("and moving together zoom back out", back < 40, f"{back} samples differ from before")
     else:
-        print("SKIP two- and three-finger taps and the pen's side button (need `adb root`)")
+        print("SKIP two- and three-finger taps, pinching and the pen's side button (need `adb root`)")
 
     # Idle: no redrawing in a loop, and no crash.
     time.sleep(3)

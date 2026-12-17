@@ -370,7 +370,15 @@ impl PenNotesApp {
                 }
                 #[cfg(target_os = "android")]
                 if self.lib.eink {
-                    ui.small("On a Boox, choose Fast or Ultrafast for Pen Notes\nin the E-Ink Center: the pen keeps up better.");
+                    if crate::android_eink::can_refresh_area()
+                        && ui
+                            .checkbox(&mut self.lib.eink_cleanup, "Clean up ink after writing")
+                            .on_hover_text("A moment after the pen lifts, the part just written on is redrawn cleanly (it flashes once): no ragged lines or shadows")
+                            .changed()
+                    {
+                        self.touch_local(now);
+                    }
+                    ui.small("On a Boox, choose Fast or Ultrafast for Pen Notes\nin the E-Ink Center: the pen keeps up better, and\nthe ink is cleaned up once you lift it.");
                 }
                 head(ui, "PEN");
                 ui.checkbox(&mut self.pressure, "Pressure sensitivity");
@@ -386,6 +394,7 @@ impl PenNotesApp {
                         self.active = None;
                         self.pen_touch = None;
                         self.fingers.clear();
+                        self.resting.clear();
                         self.touch_local(now);
                     }
                     ui.small(if self.lib.pen_only {

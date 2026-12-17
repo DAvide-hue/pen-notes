@@ -66,6 +66,34 @@ pub fn can_refresh() -> bool {
     found().kind != 0
 }
 
+/// Can the app ask this screen for a clean refresh of just a part of it (Onyx and NTX)?
+pub fn can_refresh_area() -> bool {
+    matches!(found().kind, 1 | 2)
+}
+
+/// One clean refresh of a part of the screen (the window's pixels), `delay_ms` from now: where
+/// the pen has just written. Only where [`can_refresh_area`].
+pub fn refresh_area(x: i32, y: i32, w: i32, h: i32, delay_ms: i64) {
+    let f = found();
+    let Some(class) = f.class.as_ref().filter(|_| can_refresh_area()) else { return };
+    let Some(app) = crate::ANDROID_APP.get() else { return };
+    let activity = app.activity_as_ptr();
+    if activity.is_null() {
+        return;
+    }
+    with_env(|env| {
+        // SAFETY: android-activity's global reference to the current Activity.
+        let activity = unsafe { JObject::from_raw(env, activity.cast()) };
+        env.call_static_method(
+            class,
+            jni_str!("refreshArea"),
+            jni_sig!("(Landroid/app/Activity;IJIIII)V"),
+            &[JValue::Object(&activity), JValue::Int(f.kind), JValue::Long(delay_ms), JValue::Int(x), JValue::Int(y), JValue::Int(w), JValue::Int(h)],
+        )?;
+        Ok(())
+    });
+}
+
 /// One full, clean refresh of the screen, `delay_ms` from now (once the frame just drawn is on
 /// the screen). The screen flashes once, as when an e-reader turns a page.
 pub fn refresh(delay_ms: i64) {

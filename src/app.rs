@@ -3,7 +3,7 @@
 use crate::ink::*;
 use crate::model::*;
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Painter, Pos2, Rect, Sense, Shape, Ui, Vec2, pos2, vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,25 @@ const SELECTION: Color32 = ACCENT;
 const PAGE_GAP: f32 = 24.0;
 /// Margin around the pages on screen, in pixels.
 const VIEW_MARGIN: f32 = 28.0;
+/// A finger that comes down this soon after the pen left the screen is a hand resting on it,
+/// not a gesture.
+const RESTING_HAND_SECS: f64 = 0.4;
+/// E-ink: how long the pen stays off the screen before what was written gets a clean refresh.
+const EINK_CLEANUP_SECS: f64 = 1.5;
+/// E-ink: how far around the pen's path the clean refresh reaches (points).
+const EINK_DIRTY_MARGIN: f32 = 40.0;
+
+/// Can this screen refresh a part of itself cleanly (an e-ink tablet that has the call)?
+fn eink_can_refresh_area() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        crate::android_eink::can_refresh_area()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
 /// How often to look for changes made on other devices while the app is open (seconds). Cheap:
 /// one small request when nothing changed.
 const SYNC_EVERY: f64 = 45.0;
@@ -253,6 +272,15 @@ pub struct PenNotesApp {
     last_pointer: Option<Pos2>,
     /// Pen-only mode: the touch id of the pen while it is down, and the fingers on the screen.
     pen_touch: Option<u64>,
+    /// When the pen last touched the screen (any frame it was down).
+    pen_on_t: f64,
+    /// Fingers of a hand resting on the screen while writing: they came down while the pen was
+    /// on the screen or just after, or were there when it came down. Until they lift they
+    /// neither scroll, zoom nor tap.
+    resting: HashSet<u64>,
+    /// E-ink: the part of the screen written on since its last clean refresh (points), and
+    /// when it last grew.
+    ink_dirty: Option<(Rect, f64)>,
     fingers: HashMap<u64, Pos2>,
     pen_hint_shown: bool,
     selection: Option<Selection>,
@@ -415,6 +443,9 @@ impl PenNotesApp {
             active: None,
             last_pointer: None,
             pen_touch: None,
+            pen_on_t: f64::MIN,
+            resting: HashSet::new(),
+            ink_dirty: None,
             fingers: HashMap::new(),
             pen_hint_shown: false,
             selection: None,
@@ -1022,8 +1053,54 @@ impl PenNotesApp {
             return;
         }
         self.eink_refreshed = now;
+        self.ink_dirty = None;
         #[cfg(target_os = "android")]
         crate::android_eink::refresh(250);
+    }
+
+    /// E-ink: the pen (or a finger) writing, erasing or drawing a lasso or ruler line at `p` (a
+    /// place on the screen): that part of the screen gets a clean refresh once it stops.
+    fn note_written(&mut self, p: Pos2, now: f64) {
+        if !self.lib.eink || !matches!(self.active, Some(Active::Ink { .. } | Active::Erase { .. } | Active::Lasso { .. } | Active::Ruler { .. })) {
+            return;
+        }
+        // Room for the widest pen, the eraser's circle and the line's ends.
+        let r = Rect::from_center_size(p, Vec2::splat(2.0 * EINK_DIRTY_MARGIN));
+        self.ink_dirty = Some((self.ink_dirty.map_or(r, |(d, _)| d.union(r)), now));
+    }
+
+    /// E-ink: once the pen has stayed off the screen a moment after writing, the part written
+    /// on gets one clean refresh. Ink drawn in a fast refresh mode (the one that keeps up with the
+    /// pen) is ragged and leaves shadows; tablets' own note apps clean it up the same way, a
+    /// moment after the pen lifts. Only where the screen can refresh a part of itself.
+    fn eink_cleanup(&mut self, ctx: &egui::Context, now: f64) {
+        let Some((area, t)) = self.ink_dirty else { return };
+        if !self.lib.eink || !self.lib.eink_cleanup || !eink_can_refresh_area() {
+            self.ink_dirty = None;
+            return;
+        }
+        if self.active.is_some() || self.pen_touch.is_some() {
+            return;
+        }
+        let wait = EINK_CLEANUP_SECS - (now - t.max(self.pen_on_t));
+        if wait > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            return;
+        }
+        self.ink_dirty = None;
+        let ppp = ctx.pixels_per_point();
+        let px = area.intersect(ctx.content_rect());
+        if px.is_positive() {
+            #[cfg(target_os = "android")]
+            crate::android_eink::refresh_area(
+                (px.min.x * ppp).floor() as i32,
+                (px.min.y * ppp).floor() as i32,
+                (px.width() * ppp).ceil() as i32,
+                (px.height() * ppp).ceil() as i32,
+                250,
+            );
+        }
+        let _ = ppp;
     }
     /// A message that stays `secs` seconds (toasts normally last 3 s).
     fn show_toast_for(&mut self, text: impl Into<String>, now: f64, secs: f64) {
@@ -1564,21 +1641,18 @@ impl PenNotesApp {
         if covered {
             self.fingers.clear();
             self.finger_down.clear();
+            self.resting.clear();
             self.fling = 0.0;
         }
 
         // Zoom (pinch / ctrl + scroll), keeping the point between the fingers (or under the
-        // pointer) still. In "pen only" mode fingers don't move the pointer: the pinch's middle.
+        // pointer) still. In "pen only" mode a pinch on the page is read from the fingers
+        // themselves (see `pen_only_input`), so egui's is left out there: it would count twice.
         let zoom_at = multi.as_ref().map(|m| m.center_pos).or(ptr).filter(|p| !crate::touch_pointer::is_away(*p));
         let zoom_here = zoom_at.is_some_and(|p| view.contains(p));
-        if (zoom_delta - 1.0).abs() > 1e-4 && zoom_here && !covered && !(self.lib.pen_only && (self.pen_touch.is_some() || self.finger_edit.is_some())) {
-            self.zoom = (self.zoom * zoom_delta).clamp(0.5, 4.0);
-            if let Some(p) = zoom_at {
-                let new_scale = self.scale_for(view);
-                self.scroll_y += (p.y - view.top() - VIEW_MARGIN) * (1.0 / scale - 1.0 / new_scale);
-                self.scroll_x += (p.x - view.center().x) * (1.0 / scale - 1.0 / new_scale);
-            }
-            self.glide = None;
+        let pen_only_pinch = self.lib.pen_only && cfg!(target_os = "android") && multi.is_some();
+        if (zoom_delta - 1.0).abs() > 1e-4 && zoom_here && !covered && !pen_only_pinch && !(self.lib.pen_only && (self.pen_touch.is_some() || self.finger_edit.is_some())) {
+            self.zoom_by(view, zoom_delta, zoom_at);
         }
 
         // Pen only: the pen writes, fingers scroll. Touches are read one by one, so a hand resting on
@@ -1645,6 +1719,7 @@ impl PenNotesApp {
                         self.erase_if_pen_erases(id);
                     }
                     self.begin(p, view, now);
+                    self.note_written(p, now);
                 }
             }
         }
@@ -1848,7 +1923,21 @@ impl PenNotesApp {
     /// one, so a hand resting on the screen neither writes nor stops the pen. Every move and lift
     /// is read, even over a menu (a lost lift kept the next tap of the pen from writing): only
     /// where a touch comes down decides what it does.
+    /// Zooms by `factor`, keeping the page under `at` (a place on the screen) where it is.
+    fn zoom_by(&mut self, view: Rect, factor: f32, at: Option<Pos2>) {
+        let scale = self.scale_for(view);
+        self.zoom = (self.zoom * factor).clamp(0.5, 4.0);
+        if let Some(p) = at {
+            let new_scale = self.scale_for(view);
+            self.scroll_y += (p.y - view.top() - VIEW_MARGIN) * (1.0 / scale - 1.0 / new_scale);
+            self.scroll_x += (p.x - view.center().x) * (1.0 / scale - 1.0 / new_scale);
+        }
+        self.glide = None;
+    }
+
     fn pen_only_input(&mut self, ctx: &egui::Context, view: Rect, now: f64, dt: f32, scale: f32) {
+        // Where the fingers on the page were before this frame's touches, for pinching.
+        let before = self.fingers.clone();
         let touches: Vec<(u64, egui::TouchPhase, Pos2, Option<f32>)> = ctx.input(|i| {
             i.events
                 .iter()
@@ -1872,6 +1961,13 @@ impl PenNotesApp {
                         }
                         self.finger_edit = None;
                         self.pen_touch = Some(id);
+                        // Fingers on the screen as the pen comes down are the writing hand:
+                        // they stop scrolling, and lifting them is no tap.
+                        self.resting.extend(self.fingers.drain().map(|(f, _)| f));
+                        for d in self.finger_down.values_mut() {
+                            d.moved = true;
+                            d.held = true;
+                        }
                         if self.blocked_at(ctx, view, pos) {
                             // A button, menu or dialog: the pointer takes it (see touch_pointer).
                             continue;
@@ -1887,6 +1983,7 @@ impl PenNotesApp {
                         self.last_pointer = Some(pos);
                         self.erase_if_pen_erases(id);
                         self.begin(pos, view, now);
+                        self.note_written(pos, now);
                     }
                     egui::TouchPhase::Move => {
                         if self.pen_touch == Some(id) && self.active.is_some() {
@@ -1914,6 +2011,12 @@ impl PenNotesApp {
                     if self.blocked_at(ctx, view, pos) {
                         continue;
                     }
+                    if self.pen_touch.is_some() || now - self.pen_on_t < RESTING_HAND_SECS {
+                        // A hand resting on the screen while writing.
+                        self.resting.insert(id);
+                        self.finger_down.insert(id, FingerDown { at: pos, t: now, moved: true, held: true });
+                        continue;
+                    }
                     let first = self.finger_down.is_empty() && self.fingers.is_empty();
                     if !first {
                         // Two fingers: scrolling or zooming, not a tap or a hold.
@@ -1935,6 +2038,9 @@ impl PenNotesApp {
                     }
                 }
                 egui::TouchPhase::Move => {
+                    if self.resting.contains(&id) {
+                        continue;
+                    }
                     if let Some(d) = self.finger_down.get_mut(&id) {
                         d.moved |= (pos - d.at).length() > editing::TAP_SLOP;
                     }
@@ -1951,6 +2057,7 @@ impl PenNotesApp {
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => {
                     let down = self.finger_down.remove(&id);
                     self.fingers.remove(&id);
+                    self.resting.remove(&id);
                     if self.finger_edit == Some(id) {
                         self.finger_edit = None;
                         if self.active.is_some() {
@@ -1978,6 +2085,18 @@ impl PenNotesApp {
             self.fling = -pan.y / scale / dt.max(1e-3);
             self.glide = None;
             self.paste_menu = None;
+        }
+        // Two fingers (or more) moving apart or together zoom, around the point between them.
+        // egui only follows a pinch whose fingers drive the pointer, and here fingers on the
+        // page leave the pointer alone, so the pinch is worked out from the fingers themselves.
+        if self.pen_touch.is_none() && self.finger_edit.is_none() && !input_covered(ctx) {
+            if let Some((factor, at)) = pinch(&before, &self.fingers) {
+                if view.contains(at) {
+                    self.zoom_by(view, factor, Some(at));
+                    // Letting go after a pinch doesn't send the pages gliding on.
+                    self.fling = 0.0;
+                }
+            }
         }
         // One finger held still: what's there gets selected and follows the finger, as on a
         // tablet; on an empty spot, a menu to paste or select everything.
@@ -2124,6 +2243,7 @@ impl PenNotesApp {
     }
 
     fn drag_to(&mut self, p: Pos2, view: Rect, now: f64, dt: f32, force: Option<f32>) {
+        self.note_written(p, now);
         let pressure = self.pressure;
         let delta = self.last_pointer.map(|l| p - l).unwrap_or(Vec2::ZERO);
         self.last_pointer = Some(p);
@@ -2332,9 +2452,13 @@ impl PenNotesApp {
             // Only Android tells a pen from a finger: elsewhere every touch is a finger.
             if cfg!(target_os = "android") && !touch_is_finger(id) {
                 self.multi_tap.spoil();
+                self.pen_on_t = now;
                 continue;
             }
-            let on_ui = phase == egui::TouchPhase::Start && (covered || self.blocked_at(ctx, view, pos));
+            // A hand landing as the pen writes, or just after, isn't a two-finger tap: it would
+            // undo what was just written.
+            let resting = self.pen_touch.is_some() || now - self.pen_on_t < RESTING_HAND_SECS;
+            let on_ui = phase == egui::TouchPhase::Start && (covered || resting || self.blocked_at(ctx, view, pos));
             let Some(g) = self.multi_tap.touch(id, phase, pos, now, on_ui) else { continue };
             let redo = g == crate::multi_tap::Gesture::Redo;
             let done = if redo { !self.redo.is_empty() } else { !self.undo.is_empty() };
@@ -5171,6 +5295,7 @@ impl eframe::App for PenNotesApp {
         self.paint_import_progress(&ctx);
         self.poll_pdf_job(&ctx, now);
         self.poll_sheet_job(&ctx, now);
+        self.eink_cleanup(&ctx, now);
         self.paint_pdf_progress(&ctx);
         self.watch_screen_change(now);
         self.free_unused_textures();
@@ -5726,6 +5851,29 @@ fn focus_once(ui: &Ui, r: &egui::Response) {
 
 /// Is this touch a finger (not the pen)? Only Android tells them apart.
 #[allow(unused_variables)]
+/// How much two or more fingers pinched between two frames (where each finger was, then where
+/// it is), and the point between them now. None unless the same fingers (two or more) are down
+/// in both: a finger landing or lifting makes the middle jump.
+fn pinch(before: &HashMap<u64, Pos2>, after: &HashMap<u64, Pos2>) -> Option<(f32, Pos2)> {
+    if after.len() < 2 || after.len() != before.len() || !after.keys().all(|id| before.contains_key(id)) {
+        return None;
+    }
+    let spread = |m: &HashMap<u64, Pos2>| {
+        let n = m.len() as f32;
+        let c = m.values().fold(Vec2::ZERO, |a, p| a + p.to_vec2()) / n;
+        let d = m.values().map(|p| (p.to_vec2() - c).length()).sum::<f32>() / n;
+        (c.to_pos2(), d)
+    };
+    let (_, d0) = spread(before);
+    let (c1, d1) = spread(after);
+    // Fingers almost on one spot: no telling how far apart they move.
+    if d0 < 4.0 || d1 < 4.0 {
+        return None;
+    }
+    let factor = d1 / d0;
+    ((factor - 1.0).abs() > 1e-4).then_some((factor, c1))
+}
+
 fn touch_is_finger(id: u64) -> bool {
     #[cfg(target_os = "android")]
     {
@@ -5896,6 +6044,24 @@ fn draw_brush_sample(p: &Painter, r: Rect, b: Brush, ink: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingers_moving_apart_zoom_in_around_the_point_between_them() {
+        let at = |pts: &[(u64, f32, f32)]| pts.iter().map(|&(id, x, y)| (id, pos2(x, y))).collect::<HashMap<u64, Pos2>>();
+        // Twice as far apart, around (300, 200).
+        let (f, c) = pinch(&at(&[(1, 250.0, 200.0), (2, 350.0, 200.0)]), &at(&[(1, 200.0, 200.0), (2, 400.0, 200.0)])).unwrap();
+        assert!((f - 2.0).abs() < 1e-4 && (c - pos2(300.0, 200.0)).length() < 1e-3);
+        // Together: zooming out.
+        let (f, _) = pinch(&at(&[(1, 200.0, 200.0), (2, 400.0, 200.0)]), &at(&[(1, 250.0, 200.0), (2, 350.0, 200.0)])).unwrap();
+        assert!((f - 0.5).abs() < 1e-4);
+        // Moving together, the same distance apart: only scrolling.
+        assert!(pinch(&at(&[(1, 200.0, 200.0), (2, 400.0, 200.0)]), &at(&[(1, 210.0, 260.0), (2, 410.0, 260.0)])).is_none());
+        // One finger, a finger landing or lifting, or a different finger: nothing.
+        assert!(pinch(&at(&[(1, 200.0, 200.0)]), &at(&[(1, 300.0, 200.0)])).is_none());
+        assert!(pinch(&at(&[(1, 200.0, 200.0)]), &at(&[(1, 200.0, 200.0), (2, 400.0, 200.0)])).is_none());
+        assert!(pinch(&at(&[(1, 200.0, 200.0), (2, 400.0, 200.0), (3, 300.0, 300.0)]), &at(&[(1, 150.0, 200.0), (2, 450.0, 200.0)])).is_none());
+        assert!(pinch(&at(&[(1, 200.0, 200.0), (2, 400.0, 200.0)]), &at(&[(1, 150.0, 200.0), (3, 450.0, 200.0)])).is_none());
+    }
 
     /// The emulator's tablet held sideways, two pages side by side, and held upright, one page.
     fn sideways() -> Rect {

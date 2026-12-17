@@ -292,6 +292,9 @@ pub struct Library {
     /// The app already looked whether this device has an e-ink screen (or the person chose).
     #[serde(default)]
     pub eink_auto_done: bool,
+    /// E-ink: a clean refresh of what was just written once the pen lifts (this device only).
+    #[serde(default = "yes")]
+    pub eink_cleanup: bool,
 }
 
 fn yes() -> bool {
@@ -360,6 +363,7 @@ impl Library {
             guide_done: false,
             eink: false,
             eink_auto_done: false,
+            eink_cleanup: true,
         }
     }
 

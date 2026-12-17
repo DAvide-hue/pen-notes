@@ -12,6 +12,10 @@ import java.util.Locale;
  * one, and asking its screen for one clean, full refresh that wipes the shadows earlier pictures
  * leave behind.
  *
+ * It can also refresh just a part of the screen cleanly: where the pen has just written, once it
+ * has stayed off the screen a moment. Ink drawn in a fast refresh mode (the one that keeps up
+ * with the pen) is ragged and leaves shadows; the tablets' own note apps clean it up the same way.
+ *
  * Only calls that open-source reading apps already make in the open are used, as KOReader
  * (MIT licence, github.com/koreader/android-luajit-launcher, the device/epd folder) does: they are
  * looked up by name while the app runs, so a tablet without them simply skips the refresh. Nothing
@@ -32,6 +36,9 @@ public final class Eink {
     // The waveform values KOReader uses for a full, clean refresh (GC16, whole screen).
     private static final int ONYX_FULL = 32 + 64 + 2; // UPDATE_FULL + WAIT + GC16
     private static final int NTX_FULL = 32 + 2; // UPDATE_FULL + GC16
+    // KOReader's "partial" refresh of a part of the screen, the one it uses for page content.
+    private static final int ONYX_PART = 2; // UPDATE_PARTIAL + GC16
+    private static final int NTX_PART = 2; // UPDATE_PARTIAL + GC16
 
     private Eink() {}
 
@@ -89,6 +96,21 @@ public final class Eink {
      * the screen by then). Returns straight away; a refresh that fails is only written to the log.
      */
     public static void refresh(final Activity activity, final int kind, final long delayMs) {
+        update(activity, kind, delayMs, null);
+    }
+
+    /**
+     * One clean refresh of a part of the screen (x, y, width, height in the window's pixels)
+     * after delayMs. Only Onyx and NTX tablets can refresh a part; elsewhere it does nothing.
+     */
+    public static void refreshArea(final Activity activity, final int kind, final long delayMs, int x, int y, int w, int h) {
+        if (kind != ONYX && kind != NTX) {
+            return;
+        }
+        update(activity, kind, delayMs, new int[] {x, y, w, h});
+    }
+
+    private static void update(final Activity activity, final int kind, final long delayMs, final int[] area) {
         if (kind == NONE || activity == null) {
             return;
         }
@@ -98,13 +120,21 @@ public final class Eink {
                 try {
                     Thread.sleep(delayMs);
                     View view = activity.getWindow().getDecorView();
-                    int w = view.getWidth(), h = view.getHeight();
+                    int vw = view.getWidth(), vh = view.getHeight();
+                    int x = 0, y = 0, w = vw, h = vh;
+                    if (area != null) {
+                        // Inside the window, and not empty.
+                        x = Math.max(0, Math.min(area[0], vw - 1));
+                        y = Math.max(0, Math.min(area[1], vh - 1));
+                        w = Math.max(1, Math.min(area[2], vw - x));
+                        h = Math.max(1, Math.min(area[3], vh - y));
+                    }
                     if (kind == ONYX) {
                         Method m = View.class.getMethod("refreshScreen", int.class, int.class, int.class, int.class, int.class);
-                        m.invoke(view, 0, 0, w, h, ONYX_FULL);
+                        m.invoke(view, x, y, w, h, area == null ? ONYX_FULL : ONYX_PART);
                     } else if (kind == NTX) {
                         Method m = View.class.getMethod("postInvalidateDelayed", long.class, int.class, int.class, int.class, int.class, int.class);
-                        m.invoke(view, 0L, 0, 0, w, h, NTX_FULL);
+                        m.invoke(view, 0L, x, y, w, h, area == null ? NTX_FULL : NTX_PART);
                     } else if (kind == ROCKCHIP) {
                         Object manager = activity.getSystemService("eink");
                         Method m = Class.forName("android.os.EinkManager").getDeclaredMethod("sendOneFullFrame");
