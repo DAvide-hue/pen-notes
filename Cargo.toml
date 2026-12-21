@@ -1,6 +1,6 @@
 [package]
 name = "pen_notes"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 description = "Handwritten notebooks: pens, highlighter, eraser, lasso, pictures and smooth page turning"
 license = "GPL-3.0-or-later"
