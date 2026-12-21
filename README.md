@@ -11,9 +11,10 @@ account, no subscription, no ads, no tracking.
 - Felt pen, fountain pen and calligraphy brush, with pressure (active pens on Android).
 - Highlighter that never gets darker where it overlaps, in any colour, and faded ink colours.
 - Eraser for whole strokes or just the ink under it, and **scribble to erase**: scratch back and
-  forth over writing and it's gone (Undo brings it back). It knows formulas: a fraction goes with
-  its bar and an equation with its signs, while an "m" written on a fraction bar or a wave drawn
-  across an axis erases nothing.
+  forth (or up and down) over writing and it's gone, whole words with their dots and accents
+  (Undo brings it back). It knows formulas: a fraction goes with its bar and an equation with its
+  signs, while cursive m's written over other ink, a letter gone over again, a spring drawn along
+  its line or a wave drawn across an axis erase nothing.
 - Lasso to select, move, resize, recolour, copy and paste ink, also from one page to another:
   circling part of a stroke takes all of it. Or just tap a line, a shape or a picture to select
   it (with a finger too, on Android), pull its handles to stretch or resize it, each shape on its

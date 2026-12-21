@@ -16,6 +16,8 @@ pub mod import;
 pub mod zip;
 pub mod shapes;
 pub mod scribble;
+#[cfg(test)]
+mod scribble_scenes;
 pub mod tidy;
 pub mod multi_tap;
 pub mod touch_pointer;

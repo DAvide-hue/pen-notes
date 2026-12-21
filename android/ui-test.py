@@ -165,6 +165,19 @@ def wobbly(corners, per=12, k=7):
     return pts
 
 
+def arches(x, base, h, n):
+    """Cursive m's and n's: n arches h pixels tall on the baseline, leaning a little, with a
+    stroke up into the first and out of the last."""
+    w, slant = 0.55 * h, 0.2
+    pts = [(x - 0.3 * h, base)]
+    for k in range(n):
+        for i in range(9):
+            t = i / 8
+            pts.append((x + (k + t) * w, base - h * math.sin(math.pi * t) ** 0.5))
+    pts.append((x + n * w + 0.3 * h, base - 0.4 * h))
+    return [(round(px + slant * (base - py)), round(py)) for px, py in pts]
+
+
 def picked_tool(s):
     """The tool drawn as picked: the one whose background differs from the others'."""
     cols = {t: s.rgb(x - 30, TOOL_Y) for t, x in TOOLS.items()}
@@ -441,6 +454,40 @@ def main():
         check("and moving together zoom back out", back < 40, f"{back} samples differ from before")
     else:
         print("SKIP two- and three-finger taps, pinching and the pen's side button (need `adb root`)")
+
+    # Scribble to erase, on the strip of the right page above the rectangle: a word scribbled
+    # out goes, all of it; an "mm" written across a line and a zig-zag spring along its line stay.
+    stylus_tap(TOOLS["pen"], TOOL_Y)
+    time.sleep(0.5)
+    word = (1500, 380, 1700, 470)
+    stylus_path(arches(1530, 440, 24, 5))
+    time.sleep(0.8)
+    written = Shot("32-word").count_bright(*word, step=2)
+    passes = []
+    for k in range(9):
+        y = 402 + k * 5
+        passes += [(1515, y), (1555, y + 2), (1595, y + 1), (1628, y + 3)][:: 1 if k % 2 == 0 else -1]
+    stylus_path(passes)
+    time.sleep(2)
+    left = Shot("33-scribbled-out").count_bright(*word, step=2)
+    check("scribbling over a word erases all of it", written > 40 and left == 0, f"{written} -> {left} bright samples")
+    stylus_path([(1790, 428), (1990, 428)])
+    stylus_path(arches(1810, 440, 24, 6))
+    time.sleep(0.3)
+    m_box = (1770, 380, 2010, 470)
+    s = Shot("34-mm-across-a-line")
+    time.sleep(2)
+    kept = Shot("35-mm-kept").changed(s, *m_box, step=2)
+    check("an mm written across a line stays", s.count_bright(*m_box, step=2) > 60 and kept < 5, f"{kept} samples changed")
+    stylus_path([(2060, 420), (2470, 420)])
+    spring = [(2080, 420)] + [(2100 + 40 * k, 420 + (-24 if k % 2 == 0 else 24)) for k in range(9)] + [(2440, 420)]
+    stylus_path(spring)
+    time.sleep(0.3)
+    sp_box = (2050, 380, 2490, 460)
+    s = Shot("36-spring")
+    time.sleep(2)
+    kept = Shot("37-spring-kept").changed(s, *sp_box, step=2)
+    check("a zig-zag spring along a line stays", s.count_bright(*sp_box, step=2) > 60 and kept < 5, f"{kept} samples changed")
 
     # Idle: no redrawing in a loop, and no crash.
     time.sleep(3)
