@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 pub struct PdfOptions {
     pub background_color: bool,
     pub background_pattern: bool,
+    /// The red margin on ruled pages (this device's setting).
+    pub margin: bool,
 }
 
 /// One picture's pixels, RGBA, row by row.
@@ -53,6 +55,9 @@ fn page_content(nb: &Notebook, page: &Page, opts: PdfOptions, pic_names: &[Optio
                 while y < PAGE_H {
                     let _ = writeln!(s, "0 {:.2} m {} {:.2} l S", fy(y), PAGE_W, fy(y));
                     y += LINE_SPACING;
+                }
+                if opts.margin {
+                    let _ = writeln!(s, "{} RG {MARGIN_X:.2} 0 m {MARGIN_X:.2} {PAGE_H} l S", rgb(MARGIN_COLOR));
                 }
             }
             Pattern::Grid => {
@@ -455,11 +460,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn two_notebooks_with_one_name_make_two_files() {
+        let dir = std::env::temp_dir().join(format!("pen-notes-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut save = |name: &str| {
+            let p = free_path(&dir, name);
+            std::fs::write(&p, b"x").unwrap();
+            p.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        // Also when the names differ only in what a file name can't have.
+        let files = [save("Maths"), save("Maths"), save("Maths 2"), save("A/B"), save("A:B")];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ["Maths.pdf", "Maths 2.pdf", "Maths 2 2.pdf", "A-B.pdf", "A-B 2.pdf"]);
+    }
+
+    #[test]
     fn sample_notebook_exports() {
         let lib = Library::sample();
         let mut nb = lib.notebooks[0].clone();
         nb.pages[1].pictures.push(Picture { id: "t".into(), x: 330.0, y: 600.0, w: 200.0, h: 150.0, diagram: None, text: None, table: None });
-        let pdf = notebook_pdf(&nb, &[0, 1, 2], PdfOptions { background_color: true, background_pattern: true }, |_| {
+        let pdf = notebook_pdf(&nb, &[0, 1, 2], PdfOptions { background_color: true, background_pattern: true, margin: true }, |_| {
             let (w, h) = (40, 30);
             let rgba = (0..w * h).flat_map(|i| [(i % 255) as u8, 120, 200, if i % 7 == 0 { 0 } else { 255 }]).collect();
             Some(Pixels { w, h, rgba })
@@ -467,5 +487,26 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-1.4"));
         assert!(pdf.ends_with(b"%%EOF\n"));
         let _ = std::fs::write(std::env::temp_dir().join("pen_notes_test.pdf"), &pdf);
+    }
+
+    /// Where a page's drawing has a line from top to bottom.
+    fn uprights(nb: &Notebook, page: &Page, margin: bool) -> Vec<String> {
+        let s = page_content(nb, page, PdfOptions { background_color: true, background_pattern: true, margin }, &[], &mut Vec::new());
+        // "x 0 m x height l S", the colour before it on the margin's.
+        let x = |l: &str| l.split(" 0 m ").next().and_then(|a| a.rsplit(' ').next()).unwrap().to_owned();
+        s.lines().filter(|l| l.contains(" 0 m ") && l.ends_with(" l S")).map(x).collect()
+    }
+
+    #[test]
+    fn the_margin_is_on_ruled_pages_only() {
+        let mut nb = Notebook::new("Ruled");
+        nb.pattern = Pattern::Lines;
+        let page = Page::default();
+        assert_eq!(uprights(&nb, &page, true), [format!("{MARGIN_X:.2}")]);
+        assert!(uprights(&nb, &page, false).is_empty());
+        let layout = Page { template: Some(crate::templates::Template { kind: crate::templates::Kind::Todo, tint: 0, date: None }), ..Default::default() };
+        assert!(!uprights(&nb, &layout, true).contains(&format!("{MARGIN_X:.2}")));
+        nb.pattern = Pattern::Grid;
+        assert!(!uprights(&nb, &page, true).contains(&format!("{MARGIN_X:.2}")));
     }
 }

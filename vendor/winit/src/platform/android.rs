@@ -194,33 +194,44 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// itself what touched the screen, even when a finger takes the id a pen has just given up.
 pub const PEN_TOUCH: u64 = 1 << 40;
 
-/// Set in `Touch::id`, with [`PEN_TOUCH`], when the pen came down to erase: with its eraser end,
-/// or with a button on its side held (TCL's T-Pen, Boox, Samsung's S Pen).
+/// Set in `Touch::id`, with [`PEN_TOUCH`], when the pen came down with its eraser end.
 pub const PEN_ERASER: u64 = 1 << 41;
+
+/// Set in `Touch::id`, with [`PEN_TOUCH`], when the pen came down with a button on its side held
+/// (TCL's T-Pen, Boox, Samsung's S Pen).
+pub const PEN_BUTTON: u64 = 1 << 42;
 
 static PEN_SEEN: AtomicBool = AtomicBool::new(false);
 static PASTE_KEYS: AtomicU32 = AtomicU32::new(0);
-/// Which of Android's pointer ids (one bit each) came down to erase.
+/// Which of Android's pointer ids (one bit each) came down with the eraser end, and with a side
+/// button held.
 static ERASING: AtomicU64 = AtomicU64::new(0);
+static BUTTON_HELD: AtomicU64 = AtomicU64::new(0);
 static HOVER_ON: AtomicBool = AtomicBool::new(true);
 static PEN_HOVERING: AtomicBool = AtomicBool::new(false);
 
-/// The id a touch gets: Android's pointer id, with [`PEN_TOUCH`] for a pen and [`PEN_ERASER`] if
-/// it erases. `starts_erasing` is given when the touch comes down: whether it erases then stays
-/// with it until it lifts, so its id doesn't change half-way (a button let go mid-line, say).
-pub(crate) fn touch_id(pointer_id: u64, is_pen: bool, starts_erasing: Option<bool>) -> u64 {
+/// The id a touch gets: Android's pointer id, with [`PEN_TOUCH`] for a pen and [`PEN_ERASER`] or
+/// [`PEN_BUTTON`] for how it came down. `starts` (one of those two, or 0) is given when the touch
+/// comes down and stays with it until it lifts, so its id doesn't change half-way (a button let go
+/// mid-line, say).
+pub(crate) fn touch_id(pointer_id: u64, is_pen: bool, starts: Option<u64>) -> u64 {
     if !is_pen {
         return pointer_id;
     }
     PEN_SEEN.store(true, Ordering::Relaxed);
     let bit = 1u64 << (pointer_id & 63);
-    match starts_erasing {
-        Some(true) => ERASING.fetch_or(bit, Ordering::Relaxed),
-        Some(false) => ERASING.fetch_and(!bit, Ordering::Relaxed),
-        None => 0,
-    };
-    let eraser = ERASING.load(Ordering::Relaxed) & bit != 0;
-    pointer_id | PEN_TOUCH | if eraser { PEN_ERASER } else { 0 }
+    let mut id = pointer_id | PEN_TOUCH;
+    for (flag, held) in [(PEN_ERASER, &ERASING), (PEN_BUTTON, &BUTTON_HELD)] {
+        match starts {
+            Some(f) if f & flag != 0 => held.fetch_or(bit, Ordering::Relaxed),
+            Some(_) => held.fetch_and(!bit, Ordering::Relaxed),
+            None => 0,
+        };
+        if held.load(Ordering::Relaxed) & bit != 0 {
+            id |= flag;
+        }
+    }
+    id
 }
 
 /// Whether the touch with this id (as in `Touch::id`) is a pen (stylus or its eraser end).
@@ -228,9 +239,14 @@ pub fn touch_is_pen(id: u64) -> bool {
     id & PEN_TOUCH != 0
 }
 
-/// Whether the touch with this id is a pen that came down to erase (see [`PEN_ERASER`]).
+/// Whether the touch with this id is a pen that came down with its eraser end.
 pub fn touch_is_eraser(id: u64) -> bool {
     id & PEN_ERASER != 0
+}
+
+/// Whether the touch with this id is a pen that came down with a side button held.
+pub fn touch_is_side_button(id: u64) -> bool {
+    id & PEN_BUTTON != 0
 }
 
 /// Whether a pen has touched the screen, or hovered over it, since the app started.

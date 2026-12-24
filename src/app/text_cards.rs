@@ -11,7 +11,7 @@ pub(super) struct TextEditor {
     pub before: Page,
     /// A new, empty box: left empty, it goes away again.
     pub is_new: bool,
-    /// Put the text cursor in the box (when it opens, or after a toolbar button took it).
+    /// Put the text cursor in the box (when it opens, or after a button of its bar took it).
     pub focus: bool,
     /// Bring the box into view above the on-screen keyboard (touch screens).
     pub reveal: bool,
@@ -67,7 +67,7 @@ impl PenNotesApp {
         let before = self.nb().pages[page].clone();
         self.selection = None;
         self.text_size = size;
-        self.tool = Tool::Text;
+        self.switch_to(Tool::Text);
         self.text_editor = Some(TextEditor { page, pic, text, size, before, is_new: false, focus: true, reveal: true });
     }
 
@@ -104,7 +104,7 @@ impl PenNotesApp {
                 y = y.max(p.y + p.h + 12.0);
             }
         }
-        self.tool = Tool::Text;
+        self.switch_to(Tool::Text);
         self.new_text_at(page, pos2(x, y.min(PAGE_H - 80.0) + self.text_size * 0.7));
     }
 
@@ -155,7 +155,7 @@ impl PenNotesApp {
         let t = Theme::of(dark);
         // The box may have gone (undo, another device).
         let Some(pic) = self.nb().pages.get(ed.page).and_then(|p| p.pictures.get(ed.pic)).filter(|p| p.text.is_some()).cloned() else { return };
-        let color = pic.text.as_deref().map(|c| c.color).unwrap_or(TextCard::default_color());
+        let mut color = pic.text.as_deref().map(|c| c.color).unwrap_or(TextCard::default_color());
         let xf = self.page_xf(view, ed.page);
         let r = xf.rect_to_screen(pic.rect());
         if ed.reveal {
@@ -166,7 +166,7 @@ impl PenNotesApp {
                 self.glide = Some((self.scroll_y, target, now));
             }
         }
-        ui.painter_at(view).rect_stroke(r.expand2(vec2(6.0, 4.0)), 6.0, egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.75)), egui::StrokeKind::Outside);
+        ui.painter_at(view).rect_stroke(r.expand2(vec2(6.0, 4.0)), 0.0, egui::Stroke::new(1.5, accent().gamma_multiply(0.75)), egui::StrokeKind::Outside);
         let mut done = false;
         let mut delete = false;
         let px = (ed.size * xf.scale).max(5.0);
@@ -193,20 +193,39 @@ impl PenNotesApp {
             }
         });
         // The bar above the box (below it when there's no room above).
-        let bar_h = 36.0;
+        let bar_h = self.text_bar_h;
         let at = if r.top() - 14.0 - bar_h > view.top() { pos2(r.left(), r.top() - 12.0 - bar_h) } else { pos2(r.left(), r.bottom() + 12.0) };
         let bar = egui::Area::new(egui::Id::new("text-in-place-bar")).order(egui::Order::Foreground).fixed_pos(at).show(&ctx, |ui| {
             egui::Frame::new()
-                .fill(t.raised)
+                .fill(t.sheet)
                 .stroke(egui::Stroke::new(1.0, t.line))
-                .corner_radius(10)
                 .inner_margin(egui::Margin::symmetric(8, 4))
-                .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 80 } else { 24 }) }))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("# title  \u{00b7}  - list  \u{00b7}  [ ] to do").size(11.5).color(t.dim));
-                        ui.add_space(6.0);
-                        if ui.button(egui::RichText::new("Delete").color(Color32::from_rgb(0xD6, 0x45, 0x3D))).clicked() {
+                    let small = case::narrow(ui.ctx());
+                    ui.set_max_width(if small { fit(ui.ctx(), 700.0) } else { (view.width() - 40.0).min(700.0) });
+                    ui.horizontal_wrapped(|ui| {
+                        for (size, tip, px) in TEXT_SIZES {
+                            let glyph = |p: &Painter, r: Rect, c: Color32| {
+                                p.text(r.center() + vec2(0.0, 1.0), Align2::CENTER_CENTER, "A", ui_font(px), c);
+                            };
+                            if icon_button(ui, (ed.size - size).abs() < 0.1, tip, t.fg, glyph).clicked() {
+                                ed.size = size;
+                                ed.focus = true;
+                                self.text_size = size;
+                            }
+                        }
+                        if small {
+                            ui.end_row();
+                        }
+                        if ui.vertical(|ui| color_choice(ui, &mut color, false, &mut self.text_palette, &mut self.lib.recent_colors)).inner {
+                            ed.focus = true;
+                        }
+                        if small {
+                            ui.end_row();
+                        } else {
+                            ui.add_space(6.0);
+                        }
+                        if ui.button(egui::RichText::new("Delete").color(t.red)).clicked() {
                             delete = true;
                         }
                         if primary_button(ui, "Done").clicked() {
@@ -216,6 +235,11 @@ impl PenNotesApp {
                 });
         });
         self.text_rects = vec![area.response.rect.union(r.expand(6.0)), bar.response.rect];
+        self.text_bar_h = bar.response.rect.height();
+        if let Some(card) = self.nb_mut().pages.get_mut(ed.page).and_then(|p| p.pictures.get_mut(ed.pic)).and_then(|p| p.text.as_deref_mut()).filter(|c| c.color != color) {
+            card.color = color;
+            self.pen_color = color;
+        }
         // The page keeps the text as it is typed.
         self.apply_text(&ed);
         self.text_editor = Some(ed);

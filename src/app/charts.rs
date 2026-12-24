@@ -71,7 +71,7 @@ impl PenNotesApp {
         self.nb_mut().pages[page].pictures.push(pic);
         let idx = self.nb().pages[page].pictures.len() - 1;
         self.selection = Some(Selection { page, strokes: vec![], pictures: vec![idx], joined: false });
-        self.tool = Tool::Lasso;
+        self.switch_to(Tool::Lasso);
         self.chart_editor = Some(ChartEditor { page, pic: idx, before, is_new: true, drag: None });
         self.touch(now);
     }
@@ -96,6 +96,14 @@ impl PenNotesApp {
         pic.diagram.is_some().then_some((sel.page, sel.pictures[0]))
     }
 
+    /// The chart stays as it was edited: one undo step.
+    pub(super) fn keep_chart(&mut self, ed: ChartEditor, now: f64) {
+        if self.nb().pages.get(ed.page).is_some_and(|p| *p != ed.before) {
+            self.push_undo(ed.page, ed.before);
+            self.touch(now);
+        }
+    }
+
     pub(super) fn chart_editor_window(&mut self, ctx: &egui::Context) {
         let Some(mut ed) = self.chart_editor.take() else { return };
         let now = ctx.input(|i| i.time);
@@ -111,7 +119,7 @@ impl PenNotesApp {
         let win_w = (screen.width() - 40.0).min(if wide { 960.0 } else { 560.0 });
         let mut close: Option<bool> = None; // Some(true) = keep the changes, Some(false) = cancel
 
-        egui::Modal::new(egui::Id::new("chart-editor")).show(ctx, |ui| {
+        modal(ctx, "chart-editor").show(ctx, |ui| {
             ui.set_width(win_w);
             ui.horizontal(|ui| {
                 ui.heading(if ed.is_new { format!("New {}", d.kind.name().to_lowercase()) } else { d.kind.name().to_owned() });
@@ -140,7 +148,7 @@ impl PenNotesApp {
                 let k = (preview_max.x / pw).min(preview_max.y / ph);
                 let size = vec2(pw * k, ph * k);
                 let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-                ui.painter().rect_filled(rect.expand(6.0), 10.0, if dark { Color32::from_gray(20) } else { Color32::from_gray(225) });
+                ui.painter().rect_filled(rect.expand(6.0), 0.0, if dark { Color32::from_gray(20) } else { Color32::from_gray(225) });
                 crate::diagram::paint(ui.painter(), &drawing, rect.min, k, vec2(pw, ph), Some(page_bg), dark);
                 if d.kind == Kind::Phase {
                     if let Some(f) = drawing.frame {
@@ -181,7 +189,7 @@ impl PenNotesApp {
                     }
                 }
                 for e in &drawing.errors {
-                    ui.colored_label(Color32::from_rgb(0xE0, 0x5A, 0x50), e);
+                    ui.colored_label(t.red, e);
                 }
                 if d.kind == Kind::Phase {
                     ui.label(egui::RichText::new("Tap the chart to start a trajectory there; drag a dot to move it.").small().color(t.dim));
@@ -225,10 +233,7 @@ impl PenNotesApp {
         match close {
             None => self.chart_editor = Some(ed),
             Some(true) => {
-                if self.nb().pages[ed.page] != ed.before {
-                    self.push_undo(ed.page, ed.before);
-                    self.touch(now);
-                }
+                self.keep_chart(ed, now);
                 self.show_toast("Select the chart with the lasso to move or resize it; tap it twice to edit it again.", now);
             }
             Some(false) => {
@@ -250,7 +255,7 @@ fn round_to(v: f64, span: f64) -> f64 {
 
 fn section(ui: &mut Ui, text: &str, dark: bool) {
     ui.add_space(6.0);
-    ui.label(egui::RichText::new(text.to_uppercase()).size(11.0).strong().color(dim_color(dark)));
+    ui.label(theme::section(text, dim_color(dark)));
 }
 
 /// A round colour button that opens the list of colours.
@@ -264,7 +269,7 @@ fn color_button(ui: &mut Ui, color: &mut [u8; 4], dark: bool) {
                 let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                 ui.painter().circle_filled(r.center(), 10.0, display_color(*c, dark));
                 if *c == *color {
-                    ui.painter().circle_stroke(r.center(), 12.5, egui::Stroke::new(2.0, ACCENT));
+                    ui.painter().circle_stroke(r.center(), 12.5, egui::Stroke::new(2.0, accent()));
                 }
                 if resp.on_hover_text(name).clicked() {
                     *color = *c;
@@ -331,7 +336,7 @@ fn chart_controls(ui: &mut Ui, d: &mut Diagram, w: &mut f32, h: &mut f32, dark: 
                 ui.label("to");
                 number(ui, &mut d.x_max, 0.1);
             });
-            ui.checkbox(&mut d.y_auto, "Fit y to the curves");
+            tick(ui, &mut d.y_auto, "Fit y to the curves");
             if !d.y_auto {
                 ui.horizontal(|ui| {
                     ui.label("y from");
@@ -349,17 +354,17 @@ fn chart_controls(ui: &mut Ui, d: &mut Diagram, w: &mut f32, h: &mut f32, dark: 
             match d.kind {
                 Kind::Bode => {
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut d.show_mag, "Magnitude");
-                        ui.checkbox(&mut d.show_phase, "Phase");
+                        tick(ui, &mut d.show_mag, "Magnitude");
+                        tick(ui, &mut d.show_phase, "Phase");
                     });
-                    ui.checkbox(&mut d.margins, "Gain and phase margins");
+                    tick(ui, &mut d.margins, "Gain and phase margins");
                 }
                 Kind::Step => {
-                    ui.checkbox(&mut d.impulse, "Impulse response instead of step");
+                    tick(ui, &mut d.impulse, "Impulse response instead of step");
                     if !d.impulse {
-                        ui.checkbox(&mut d.final_value, "Line at the final value");
+                        tick(ui, &mut d.final_value, "Line at the final value");
                     }
-                    ui.checkbox(&mut d.t_auto, "Choose the duration for me");
+                    tick(ui, &mut d.t_auto, "Choose the duration for me");
                     if !d.t_auto {
                         ui.horizontal(|ui| {
                             ui.label("Up to");
@@ -377,7 +382,7 @@ fn chart_controls(ui: &mut Ui, d: &mut Diagram, w: &mut f32, h: &mut f32, dark: 
                 _ => {}
             }
             if matches!(d.kind, Kind::Bode | Kind::Nyquist) {
-                ui.checkbox(&mut d.w_auto, "Choose the frequencies for me");
+                tick(ui, &mut d.w_auto, "Choose the frequencies for me");
                 if !d.w_auto {
                     ui.horizontal(|ui| {
                         ui.label("\u{03c9} from");
@@ -429,20 +434,20 @@ fn chart_controls(ui: &mut Ui, d: &mut Diagram, w: &mut f32, h: &mut f32, dark: 
             });
             section(ui, "Show", dark);
             ui.horizontal(|ui| {
-                ui.checkbox(&mut d.field, "Direction arrows");
+                tick(ui, &mut d.field, "Direction arrows");
                 if d.field {
                     color_button(ui, &mut d.field_color, dark);
                     ui.add(egui::Slider::new(&mut d.field_density, 6..=32).text("density"));
                 }
             });
-            ui.checkbox(&mut d.equilibria, "Equilibrium points (with their type)");
-            ui.checkbox(&mut d.nullclines, "Nullclines (x' = 0 orange, y' = 0 pink)");
+            tick(ui, &mut d.equilibria, "Equilibrium points (with their type)");
+            tick(ui, &mut d.nullclines, "Nullclines (x' = 0 orange, y' = 0 pink)");
             section(ui, "Trajectories", dark);
             ui.horizontal(|ui| {
                 ui.label("Follow for");
                 ui.add(egui::DragValue::new(&mut d.t_max).speed(0.2).range(0.1..=1000.0));
                 ui.label("s");
-                ui.checkbox(&mut d.backward, "also backwards");
+                tick(ui, &mut d.backward, "also backwards");
             });
             let mut remove = None;
             for (i, tr) in d.trajectories.iter_mut().enumerate() {
@@ -487,7 +492,7 @@ fn chart_controls(ui: &mut Ui, d: &mut Diagram, w: &mut f32, h: &mut f32, dark: 
         text_field(ui, &mut d.title, tw, false);
     });
     ui.horizontal(|ui| {
-        ui.checkbox(&mut d.grid, "Grid");
+        tick(ui, &mut d.grid, "Grid");
         ui.add(egui::Slider::new(&mut d.line_width, 0.5..=4.0).text("line width"));
     });
     ui.horizontal(|ui| {

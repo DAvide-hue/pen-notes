@@ -1,39 +1,45 @@
-//! The window: library of notebooks, the notebook editor with its toolbar, page list and pages.
+//! The window: the app's state, the notebook's pages and the pen on them, saving and syncing.
 
 use crate::ink::*;
 use crate::model::*;
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Painter, Pos2, Rect, Sense, Shape, Ui, Vec2, pos2, vec2};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod case;
 mod charts;
+#[cfg(test)]
+mod frame_tests;
 mod colors;
 mod home;
 mod icons;
 mod motion;
+mod quick;
+mod shelf;
 use motion::{icon_button_ex, shown, thickness_row};
 mod ink_cache;
+mod strip;
 mod symbols;
+mod tabs;
+use tabs::{UndoEntry, UndoStore};
 mod template_picker;
 mod text_cards;
 mod import_ui;
 mod guide;
+mod theme;
+use colors::color_choice;
+use theme::*;
 mod editing;
 use editing::{FingerDown, Grip};
 use template_picker::PickerMode;
+use crate::resting::RESTING_HAND_SECS;
 
-/// Pen Notes indigo.
-const ACCENT: Color32 = Color32::from_rgb(0x5B, 0x5B, 0xD6);
-const SELECTION: Color32 = ACCENT;
 /// Gap between pages, in page points.
 const PAGE_GAP: f32 = 24.0;
 /// Margin around the pages on screen, in pixels.
 const VIEW_MARGIN: f32 = 28.0;
-/// A finger that comes down this soon after the pen left the screen is a hand resting on it,
-/// not a gesture.
-const RESTING_HAND_SECS: f64 = 0.4;
 /// E-ink: how long the pen stays off the screen before what was written gets a clean refresh.
 const EINK_CLEANUP_SECS: f64 = 1.5;
 /// E-ink: how far around the pen's path the clean refresh reaches (points).
@@ -138,6 +144,9 @@ enum Active {
     Ink { page: usize, stroke: Stroke, last: Pos2, pen: Pos2, last_t: f64, smooth_w: f32, still_t: f64, still_at: Pos2, tried: bool, snap: Option<Box<Snap>> },
     Ruler { page: usize, start: Pos2, end: Pos2 },
     Erase { page: usize, last: Pos2, before: Page },
+    /// The pen came down at `at` (screen) with its side button held: lifted there it's a tap (the
+    /// quick menu), dragged on it erases all along `path`.
+    ButtonDown { page: usize, at: Pos2, path: Vec<Pos2> },
     Lasso { page: usize, start: Pos2, pts: Vec<Pos2> },
     /// Dragging the selection. `start` and `at`: where (page points) and when it was pressed;
     /// `moved`: it went further than a tap does (a tap picks one thing out of the selection).
@@ -162,31 +171,20 @@ struct Selection {
     joined: bool,
 }
 
-struct UndoEntry {
-    notebook: usize,
-    /// Each changed page as it was before (several when ink moved from one page to another).
-    pages: Vec<(usize, Page)>,
+/// The window "Save as PDF".
+struct Exporting {
+    opts: crate::pdf::PdfOptions,
+    /// One file for each of these.
+    notebooks: Vec<String>,
+    /// Just this page.
+    page: Option<usize>,
+    /// The page that was in view.
+    current: usize,
 }
 
 enum Screen {
     Library,
     Editor,
-}
-
-enum LibItem {
-    Folder(usize),
-    Notebook(usize),
-}
-
-enum LibAction {
-    OpenFolder(Option<String>),
-    OpenNotebook(usize),
-    NewNotebook,
-    NewFolder,
-    Duplicate(usize),
-    MoveNotebook(usize, Option<String>),
-    MoveFolder(String, Option<String>),
-    Import,
 }
 
 /// The list of PDFs (or spreadsheets) found on the device, to choose one to import.
@@ -209,7 +207,7 @@ enum Confirm {
     DeleteFolder(String),
     DeletePage(usize),
     ClearPage(usize),
-    DeleteNotebook(usize),
+    DeleteNotebooks(Vec<String>),
 }
 
 pub struct PenNotesApp {
@@ -218,11 +216,29 @@ pub struct PenNotesApp {
     /// Android's on-screen keyboard, kept in step with the text box being typed in.
     keyboard: crate::keyboard::Keyboard,
     lib: Library,
+    /// What this device remembers: open notebooks, places, the pen case.
+    desk: crate::desk::Desk,
+    /// The desk as last looked at, and when it last changed (None: saved).
+    desk_seen: crate::desk::Desk,
+    desk_changed: Option<f64>,
+    /// The notebook just opened goes back here once the page area's size is known.
+    go_back_to: Option<crate::desk::Place>,
+    /// The place it went back to, and the scroll and zoom that gave. While nothing has moved
+    /// since, a page area that changes size (Android settles it over the first frames) goes back
+    /// to that same place.
+    went_back: Option<(crate::desk::Place, Option<(Vec2, f32)>)>,
+    /// The pen of the case used last.
+    last_pen: usize,
     store: Option<Store>,
     dirty: bool,
     last_change: f64,
     screen: Screen,
-    show_sidebar: bool,
+    strip: strip::Strip,
+    /// The insert menu shows the kinds of chart.
+    insert_charts: bool,
+    /// The window "Paper for every page".
+    paper_open: bool,
+    shelf: shelf::Shelf,
     /// Only the flagged pages are shown, in this notebook (its id).
     flagged_only: Option<String>,
     /// Pages side by side right now: two pages only when the screen is wider than tall.
@@ -238,6 +254,10 @@ pub struct PenNotesApp {
     /// Where the page was touched and held with nothing there (page, page points): the Paste /
     /// Select all menu shows there.
     paste_menu: Option<(usize, Pos2)>,
+    /// The quick menu, open at this spot of a page (page points).
+    quick_menu: Option<(usize, Pos2)>,
+    /// The colours for the selection are open instead of its menu; `true` with the whole palette.
+    selection_colors: Option<bool>,
     /// Where a shape's end being drawn or dragged has just joined another shape (page, page
     /// points): a ring shows there.
     join_mark: Option<(usize, Pos2)>,
@@ -249,6 +269,9 @@ pub struct PenNotesApp {
     touch_pointer: crate::touch_pointer::TouchPointer,
     /// Two or three fingers tapping together: undo, redo.
     multi_tap: crate::multi_tap::MultiTap,
+    /// How much of the window Android's bars cover (pixels), and the window and time that was for.
+    #[cfg(target_os = "android")]
+    bars: Option<(Vec2, f64, [i32; 4])>,
     /// The pen is erasing with its eraser end or a side button: the tool to go back to after.
     button_eraser: Option<Tool>,
     /// The ink of the pages in view, kept as triangles from one frame to the next.
@@ -266,7 +289,6 @@ pub struct PenNotesApp {
     eraser_mode: EraserMode,
     lasso_mode: LassoMode,
     laser_mode: LaserMode,
-    pressure: bool,
 
     active: Option<Active>,
     last_pointer: Option<Pos2>,
@@ -290,8 +312,7 @@ pub struct PenNotesApp {
     /// The page that ink was copied from (Ctrl/Cmd+V pastes it back there while it's in view).
     clip_page: Option<usize>,
     laser: Vec<(usize, Pos2, f64)>,
-    undo: Vec<UndoEntry>,
-    redo: Vec<UndoEntry>,
+    undo: UndoStore,
 
     /// Vertical position in page points (top of the view).
     scroll_y: f32,
@@ -304,17 +325,12 @@ pub struct PenNotesApp {
     textures: HashMap<String, egui::TextureHandle>,
     pictures_mem: HashMap<String, egui::ColorImage>,
     toast: Option<(String, f64)>,
+    /// Something the person has to know before going on; it stays until they say so.
+    notice: Option<String>,
     confirm: Option<Confirm>,
-    renaming: Option<(usize, String)>,
+    /// The notebook (its id) getting another name.
+    renaming: Option<(String, String)>,
     renaming_folder: Option<(String, String)>,
-    /// The folder open in the library (None = top level).
-    folder_view: Option<String>,
-    /// The home screen shows the most recently changed notebooks instead of a folder.
-    show_recent: bool,
-    /// Folders open in the home side menu.
-    expanded: std::collections::HashSet<String>,
-    /// The home side menu: open or closed by the person (None: open on wide screens).
-    lib_sidebar: Option<bool>,
     sync: Option<crate::sync::Sync>,
     sync_dialog: bool,
     sync_key_edit: (String, String),
@@ -329,11 +345,10 @@ pub struct PenNotesApp {
     /// Something changed since the last sync started.
     sync_dirty: bool,
     last_sync_try: f64,
-    /// Export options and the page that was in view.
-    exporting: Option<(crate::pdf::PdfOptions, usize)>,
+    exporting: Option<Exporting>,
     /// The export sheet's "File name".
     export_name: String,
-    /// The last PDF saved, so it can be opened again from the ••• menu.
+    /// The last PDF saved, so it can be opened again from the notebook's menu.
     last_pdf: Option<PathBuf>,
     open_after_export: bool,
 
@@ -357,7 +372,7 @@ pub struct PenNotesApp {
     chart_editor: Option<charts::ChartEditor>,
     /// "My symbols" list shown next to the page.
     symbols_open: bool,
-    /// The Settings window (home screen, or Settings… in the ••• menu).
+    /// The Settings window (from the shelf, or the notebook's menu).
     settings_open: bool,
     symbol_pad: Option<symbols::SymbolPad>,
     symbol_prompt: Option<symbols::SymbolPrompt>,
@@ -377,7 +392,14 @@ pub struct PenNotesApp {
     /// Where the symbols list is on screen (the pen doesn't write there).
     symbols_rect: Option<Rect>,
     /// The colour palette popover, while open (the pen must not draw under it).
-    colors_rect: Option<Rect>,
+    /// How high the bar over the text being typed was, and whether its palette is open.
+    text_bar_h: f32,
+    text_palette: bool,
+    case: case::Case,
+    hold: crate::hold::Hold,
+    edge_touches: crate::resting::EdgeTouches,
+    /// Picked while the pen was down: it counts from the next stroke.
+    next_pick: Option<crate::desk::Picked>,
     /// Ink just scribbled out, fading away (page, strokes, when).
     fades: Vec<(usize, Vec<Stroke>, f64)>,
     /// Pages written on (notebook id, page) since they were last tidied or left.
@@ -386,8 +408,6 @@ pub struct PenNotesApp {
     tidy_anim: Option<(String, usize, Page, f64)>,
     /// Which screen was shown last frame (true: a notebook).
     screen_was: Option<bool>,
-    /// Screenshot test: open the colour palette.
-    test_palette: bool,
     /// Screenshot test: a pretend pen is still pressed down.
     test_holding: bool,
     /// The page before the selection was recoloured, until the pointer lets go (one undo step).
@@ -406,26 +426,45 @@ pub struct PenNotesApp {
 impl PenNotesApp {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
         let store = if screenshot.is_some() { None } else { default_data_dir().map(Store::new) };
-        let lib = store.as_ref().and_then(|s| s.load()).unwrap_or_else(Library::sample);
+        let mut desk = store.as_ref().and_then(|s| s.load_desk()).unwrap_or_default();
+        let (lib, notice) = match &store {
+            Some(s) => open_library(s, &mut desk),
+            None => (Library::sample(), None),
+        };
+        // Nothing remembered: the first start of this version, or a file that can't be read.
+        let first_start = desk.current.is_none() && desk.places.is_empty();
         let mut app = Self {
             guide: None,
             keyboard: Default::default(),
             lib,
+            desk_seen: desk.clone(),
+            desk,
+            desk_changed: None,
+            go_back_to: None,
+            went_back: None,
+            last_pen: 0,
             store,
             dirty: false,
             last_change: 0.0,
             screen: Screen::Editor,
-            show_sidebar: true,
+            strip: Default::default(),
+            insert_charts: false,
+            paper_open: false,
+            shelf: Default::default(),
             flagged_only: None,
             cols_now: 0,
             place: None,
             finger_down: HashMap::new(),
             finger_edit: None,
             paste_menu: None,
+            quick_menu: None,
+            selection_colors: None,
             join_mark: None,
             menu_rects: Vec::new(),
             touch_pointer: Default::default(),
             multi_tap: Default::default(),
+            #[cfg(target_os = "android")]
+            bars: None,
             button_eraser: None,
             ink_cache: Default::default(),
             eink_refreshed: f64::MIN,
@@ -439,7 +478,6 @@ impl PenNotesApp {
             eraser_mode: EraserMode::Precise,
             lasso_mode: LassoMode::Freehand,
             laser_mode: LaserMode::Trail,
-            pressure: true,
             active: None,
             last_pointer: None,
             pen_touch: None,
@@ -453,8 +491,7 @@ impl PenNotesApp {
             paste_count: 0.0,
             clip_page: None,
             laser: Vec::new(),
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: Default::default(),
             scroll_y: 0.0,
             scroll_x: 0.0,
             zoom: 1.0,
@@ -464,13 +501,10 @@ impl PenNotesApp {
             textures: HashMap::new(),
             pictures_mem: HashMap::new(),
             toast: None,
+            notice,
             confirm: None,
             renaming: None,
             renaming_folder: None,
-            folder_view: None,
-            show_recent: false,
-            expanded: Default::default(),
-            lib_sidebar: None,
             sync: None,
             sync_dialog: false,
             sync_key_edit: (String::new(), String::new()),
@@ -507,8 +541,12 @@ impl PenNotesApp {
             import_run: None,
             import_report: None,
             symbols_rect: None,
-            colors_rect: None,
-            test_palette: false,
+            text_bar_h: 48.0,
+            text_palette: false,
+            case: Default::default(),
+            hold: Default::default(),
+            edge_touches: Default::default(),
+            next_pick: None,
             test_holding: false,
             fades: Vec::new(),
             edited: Vec::new(),
@@ -525,6 +563,24 @@ impl PenNotesApp {
             app.lib.notebooks.push(Notebook::new("Quick notes"));
         }
         app.lib.current = app.lib.current.min(app.lib.notebooks.len() - 1);
+        // The current tab, where it was left; the shelf, if its notebook is gone.
+        app.desk.prune(&app.lib.notebooks.iter().map(|n| n.id.clone()).collect());
+        if first_start {
+            let id = app.nb().id.clone();
+            app.desk.open_tab(&id);
+            app.desk_seen.current = None;
+        }
+        match app.desk_seen.current.clone().or(app.desk.current.clone()).and_then(|id| app.lib.notebooks.iter().position(|n| n.id == id)) {
+            Some(i) => {
+                app.lib.current = i;
+                app.go_back_to = app.desk.places.get(&app.nb().id).copied();
+            }
+            None => app.screen = Screen::Library,
+        }
+        // The pens as they were left.
+        let picked = app.desk.picked;
+        app.pick_tool(Tool::Pen);
+        app.pick(picked);
         if app.screenshot.is_some() {
             // A sample picture so the screenshot shows dropped pictures too.
             let img = sample_picture();
@@ -540,7 +596,7 @@ impl PenNotesApp {
                 }
             }
         }
-        // Screenshot test: the Settings window over the home screen.
+        // Screenshot test: the Settings window over the shelf.
         if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_SETTINGS").is_ok() {
             app.settings_open = true;
         }
@@ -645,7 +701,48 @@ impl PenNotesApp {
             app.lib.current = 0;
             app.lib.recent_colors = vec![[0xF4, 0xA6, 0xB8, 0xFF], [0x7C, 0xC4, 0xFF, 0x80], [0x2E, 0x9E, 0x4F, 0xFF]];
             app.pen_color = [0x2D, 0x6C, 0xDF, 0xB0];
-            app.test_palette = std::env::var("PEN_NOTES_TEST_INK").as_deref() == Ok("palette");
+            if std::env::var("PEN_NOTES_TEST_INK").as_deref() == Ok("palette") {
+                app.open_card(case::Card::Slot(0));
+                app.case.palette = true;
+            }
+        }
+        // Screenshot test: the case for a left-handed person, a card open, arranging the case.
+        if app.screenshot.is_some() {
+            app.desk.left_handed = std::env::var("PEN_NOTES_HAND").as_deref() == Ok("left");
+            match std::env::var("PEN_NOTES_TEST_CARD").as_deref() {
+                Ok("more") => app.open_card(case::Card::More),
+                Ok("arrange") => app.case.arranging = true,
+                Ok("quick") => app.quick_menu = Some((0, pos2(300.0, 330.0))),
+                Ok("colour") => {
+                    app.select_all(0);
+                    app.selection_colors = Some(true);
+                }
+                Ok("page") => {
+                    app.strip.menu_at = Some((Align2::RIGHT_TOP, pos2(1220.0, 120.0)));
+                    app.open_card(case::Card::Page(0));
+                }
+                Ok("pages") => app.show_all_pages(),
+                Ok(n) => {
+                    let i = n.parse().unwrap_or(0);
+                    app.pick(crate::desk::Picked::Slot(i));
+                    app.open_card(case::Card::Slot(i));
+                }
+                Err(_) => {}
+            }
+        }
+        // Screenshot test: a long notebook, and several open ones.
+        if let Some(n) = std::env::var("PEN_NOTES_TEST_PAGES").ok().and_then(|n| n.parse().ok()).filter(|_| app.screenshot.is_some()) {
+            let nb = app.nb_mut();
+            while nb.pages.len() < n {
+                nb.pages.push(Page { flagged: nb.pages.len() % 7 == 3, ..Default::default() });
+            }
+        }
+        if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_TABS").is_ok() {
+            for name in ["Physics", "Linear algebra and geometry", "To do", "Electronics lab", "Notes from the course on control"] {
+                let nb = Notebook::new(name);
+                app.desk.open_tab(&nb.id);
+                app.lib.notebooks.push(nb);
+            }
         }
         // Screenshot test: draw with a pretend pen (see `test_pen`).
         if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_PEN").is_ok() {
@@ -713,6 +810,12 @@ impl PenNotesApp {
         if app.screenshot.is_some() && std::env::var("PEN_NOTES_SCREEN").as_deref() == Ok("library") {
             app.screen = Screen::Library;
         }
+        if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_NOTICE").is_ok() {
+            app.notice = Some(unreadable_notice(Path::new("/home/someone/.local/share/Pen Notes/library-unreadable.json")));
+        }
+        if let Some(what) = std::env::var("PEN_NOTES_TEST_SHELF").ok().filter(|_| app.screenshot.is_some()) {
+            app.test_shelf(&what);
+        }
         if app.screenshot.is_none() {
             app.sync = app.store.as_ref().map(|s| crate::sync::Sync::load(&s.dir));
         } else if std::env::var("PEN_NOTES_TEST_SYNC").is_ok() {
@@ -723,13 +826,18 @@ impl PenNotesApp {
             app.sync = Some(crate::sync::Sync::load(&dir));
             app.sync_dialog = true;
         }
-        // The first time the app opens (on this device), the welcome tour.
-        if !app.lib.guide_done && app.store.is_some() {
-            app.open_guide(0.0);
+        // The first time the app opens (on this device), the tour; what's new of it after an update.
+        if app.store.is_some() {
+            app.show_guide(guide::cards_for(app.lib.guide_done, app.desk.tour_seen), 0.0);
         }
         // Screenshot test: the e-ink look.
         if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_EINK").is_ok() {
             app.lib.eink = true;
+        }
+        if app.screenshot.is_some() {
+            // (The tests above put their own notebook first.)
+            let id = app.nb().id.clone();
+            app.desk.open_tab(&id);
         }
         // An e-ink tablet: no animations, crisp ink, and the screen redrawn only when something
         // changes. Looked at once; Settings turns it on or off.
@@ -743,7 +851,8 @@ impl PenNotesApp {
             app.touch_local(0.0);
         }
         crate::ink::set_eink(app.lib.eink);
-        setup_style(&cc.egui_ctx, app.lib.dark_mode);
+        setup_fonts(&cc.egui_ctx);
+        app.apply_look(&cc.egui_ctx);
         #[cfg(target_os = "android")]
         cc.egui_ctx.options_mut(|o| o.input_options.max_click_dist = crate::touch_pointer::TAP_SLOP);
         app
@@ -781,32 +890,23 @@ impl PenNotesApp {
                 self.edited.push((id.clone(), *page));
             }
         }
-        self.undo.push(UndoEntry { notebook: self.lib.current, pages });
-        if self.undo.len() > MAX_UNDO {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
+        self.undo.push(UndoEntry { notebook: id, pages });
     }
+    /// Undoes (or redoes) the last change to the notebook in use.
     fn undo_redo(&mut self, redo: bool, now: f64) {
-        let entry = if redo { self.redo.pop() } else { self.undo.pop() };
-        let Some(e) = entry else { return };
-        if e.notebook >= self.lib.notebooks.len() || e.pages.iter().any(|(p, _)| *p >= self.lib.notebooks[e.notebook].pages.len()) {
+        let id = self.nb().id.clone();
+        let Some(e) = self.undo.take(&id, redo) else { return };
+        if e.pages.iter().any(|(p, _)| *p >= self.nb().pages.len()) {
             return;
         }
-        self.lib.current = e.notebook;
         let mut back_pages = Vec::new();
         for (page, mut before) in e.pages {
+            let current = &mut self.nb_mut().pages[page];
             // Flags are not part of the writing: undo leaves them as they are.
-            before.flagged = self.lib.notebooks[e.notebook].pages[page].flagged;
-            let current = std::mem::replace(&mut self.lib.notebooks[e.notebook].pages[page], before);
-            back_pages.push((page, current));
+            before.flagged = current.flagged;
+            back_pages.push((page, std::mem::replace(current, before)));
         }
-        let back = UndoEntry { notebook: e.notebook, pages: back_pages };
-        if redo {
-            self.undo.push(back)
-        } else {
-            self.redo.push(back)
-        }
+        self.undo.put_back(UndoEntry { notebook: id, pages: back_pages }, !redo);
         self.selection = None;
         self.touch(now);
     }
@@ -1185,15 +1285,9 @@ impl PenNotesApp {
                 let mut nb = Notebook::new(name);
                 nb.folder = folder;
                 nb.pages = pages;
+                let id = nb.id.clone();
                 self.lib.notebooks.push(nb);
-                self.lib.current = self.lib.notebooks.len() - 1;
-                self.screen = Screen::Editor;
-                self.scroll_y = 0.0;
-                self.scroll_x = 0.0;
-                self.zoom = 1.0;
-                self.selection = None;
-                self.undo.clear();
-                self.redo.clear();
+                self.open_notebook(&id, now);
                 self.touch(now);
             }
             crate::pdf_import::Target::Insert { notebook, after } => {
@@ -1203,9 +1297,8 @@ impl PenNotesApp {
                 };
                 let at = (after + 1).min(self.lib.notebooks[idx].pages.len());
                 self.lib.notebooks[idx].pages.splice(at..at, pages);
+                self.undo.forget(&notebook);
                 if self.lib.current == idx {
-                    self.undo.clear();
-                    self.redo.clear();
                     self.selection = None;
                     self.touch(now);
                     self.go_to_page(at, now);
@@ -1299,17 +1392,16 @@ impl PenNotesApp {
         let screen = ctx.content_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("pdf-progress")));
         let text = if total == 0 { format!("Opening \u{201c}{}\u{201d}…", job.name) } else { format!("Importing \u{201c}{}\u{201d}  ·  page {} of {}", job.name, (done + 1).min(total), total) };
-        let galley = painter.layout_no_wrap(text, FontId::proportional(14.0), Color32::WHITE);
+        let galley = painter.layout_no_wrap(text, ui_font(14.0), Color32::WHITE);
         let w = galley.size().x.max(220.0) + 40.0;
         let r = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 52.0), vec2(w, 50.0));
-        let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(80) };
-        painter.add(soft_shadow(shadow).as_shape(r, CornerRadius::same(16)));
-        painter.rect_filled(r, 16.0, Color32::from_rgb(0x2A, 0x2A, 0x33));
+        let t = Theme::of(self.lib.dark_mode);
+        painter.rect_filled(r, 0.0, t.bubble);
         painter.galley(pos2(r.center().x - galley.size().x / 2.0, r.top() + 9.0), galley, Color32::WHITE);
         let bar = Rect::from_min_size(pos2(r.left() + 20.0, r.bottom() - 13.0), vec2(r.width() - 40.0, 4.0));
-        painter.rect_filled(bar, 2.0, Color32::from_white_alpha(40));
+        painter.rect_filled(bar, 0.0, Color32::from_white_alpha(40));
         let f = if total == 0 { 0.05 } else { done as f32 / total as f32 };
-        painter.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.max(0.03), bar.height())), 2.0, ACCENT);
+        painter.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.max(0.03), bar.height())), 0.0, t.bubble_accent);
     }
 
     /// The list of PDFs on the device (where there is no "Open" window to use).
@@ -1341,7 +1433,7 @@ impl PenNotesApp {
         let mut chosen: Option<PathBuf> = None;
         #[allow(unused_mut)]
         let mut settings_failed = false;
-        let modal = egui::Modal::new(egui::Id::new("pdf-picker")).show(ctx, |ui| {
+        let modal = modal(ctx, "pdf-picker").show(ctx, |ui| {
             ui.set_width(460.0_f32.min(ctx.content_rect().width() - 60.0));
             ui.heading(if picker.sheets { "Insert a spreadsheet" } else { "Import a PDF" });
             ui.add_space(2.0);
@@ -1367,7 +1459,7 @@ impl PenNotesApp {
                     picker.settings_failed = true;
                     ui.add_space(8.0);
                     ui.colored_label(
-                        Color32::from_rgb(0xE0, 0x5A, 0x50),
+                        t.red,
                         "Android didn't open the settings page. Open it yourself: Settings \u{203a} Apps \u{203a} Pen Notes \u{203a} Permissions \u{203a} Files (or \u{201c}Special app access \u{203a} All files access\u{201d}) and allow it, then come back here.",
                     );
                 }
@@ -1383,15 +1475,15 @@ impl PenNotesApp {
                         let ms = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
                         if resp.hovered() || resp.is_pointer_button_down_on() {
-                            ui.painter().rect_filled(r, 10.0, t.hover);
+                            ui.painter().rect_filled(r, 0.0, t.hover);
                         }
                         let icon = Rect::from_min_size(r.min + vec2(10.0, 10.0), vec2(24.0, 32.0));
                         let (tag, color) = if picker.sheets { ("XLS", Color32::from_rgb(0x1D, 0x7A, 0x46)) } else { ("PDF", Color32::from_rgb(0xD6, 0x45, 0x3D)) };
-                        ui.painter().rect_filled(icon, 4.0, color);
-                        ui.painter().text(icon.center(), Align2::CENTER_CENTER, tag, FontId::proportional(8.5), Color32::WHITE);
+                        ui.painter().rect_filled(icon, 0.0, color);
+                        ui.painter().text(icon.center(), Align2::CENTER_CENTER, tag, ui_font(8.5), Color32::WHITE);
                         let clip = ui.painter().with_clip_rect(Rect::from_min_max(pos2(icon.right() + 12.0, r.top()), pos2(r.right() - 8.0, r.bottom())));
-                        clip.text(pos2(icon.right() + 12.0, r.top() + 17.0), Align2::LEFT_CENTER, &name, FontId::proportional(14.5), t.fg);
-                        clip.text(pos2(icon.right() + 12.0, r.top() + 36.0), Align2::LEFT_CENTER, format!("{folder}  ·  {}", ago(ms)), FontId::proportional(12.0), t.dim);
+                        clip.text(pos2(icon.right() + 12.0, r.top() + 17.0), Align2::LEFT_CENTER, &name, ui_font(14.5), t.fg);
+                        clip.text(pos2(icon.right() + 12.0, r.top() + 36.0), Align2::LEFT_CENTER, format!("{folder}  ·  {}", ago(ms)), ui_font(12.0), t.dim);
                         if resp.clicked() {
                             chosen = Some(path.clone());
                         }
@@ -1429,7 +1521,7 @@ impl PenNotesApp {
         let now = ctx.input(|i| i.time);
         let paths: Vec<PathBuf> = dropped.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_absolute() && p.exists()).collect();
         if !paths.is_empty() {
-            self.start_import(paths, self.folder_view.clone(), now);
+            self.start_import(paths, self.shelf.folder(), now);
             return;
         }
         // No path (dropped from somewhere that only hands over the contents): a PDF still works.
@@ -1437,7 +1529,7 @@ impl PenNotesApp {
             let path = file.path().to_path_buf();
             let Ok(bytes) = file.bytes() else { continue };
             if crate::pdf_import::is_pdf(&path, &bytes) {
-                let target = crate::pdf_import::Target::NewNotebook { folder: self.folder_view.clone() };
+                let target = crate::pdf_import::Target::NewNotebook { folder: self.shelf.folder() };
                 self.import_pdf_bytes(crate::pdf_import::notebook_name(&path), bytes.to_vec(), target, now);
                 return;
             }
@@ -1535,7 +1627,7 @@ impl PenNotesApp {
             self.push_undo(page, before);
             let idx = self.nb().pages[page].pictures.len() - 1;
             self.selection = Some(Selection { page, strokes: vec![], pictures: vec![idx], joined: false });
-            self.tool = Tool::Lasso;
+            self.switch_to(Tool::Lasso);
             added += 1;
         }
         if added > 0 {
@@ -1595,6 +1687,41 @@ impl PenNotesApp {
         self.show_toast_for(kind.name(), now, 1.2);
     }
 
+    /// The presses and keys of this frame, for the case and the page strip.
+    fn edge_events(&mut self, ctx: &egui::Context) -> Vec<egui::Event> {
+        let mut events: Vec<egui::Event> = ctx.input(|i| {
+            let ours = |e: &&egui::Event| matches!(e, egui::Event::Touch { .. } | egui::Event::PointerButton { .. } | egui::Event::Key { .. } | egui::Event::WindowFocused(false));
+            i.events.iter().filter(ours).cloned().collect()
+        });
+        let width = ctx.viewport_rect().width();
+        for e in &mut events {
+            if let egui::Event::Touch { id, phase, pos, .. } = e {
+                *phase = self.edge_touches.phase(id.0, !touch_is_finger(id.0), *phase, *pos, width);
+            }
+        }
+        events
+    }
+
+    /// A window or a text box is open: the keys are its own.
+    fn typing_elsewhere(&self) -> bool {
+        self.renaming.is_some()
+            || self.confirm.is_some()
+            || self.exporting.is_some()
+            || self.renaming_folder.is_some()
+            || self.sync_dialog
+            || self.pdf_picker.is_some()
+            || self.chart_editor.is_some()
+            || self.symbol_pad.is_some()
+            || self.symbol_prompt.is_some()
+            || self.template_picker.is_some()
+            || self.text_editor.is_some()
+            || self.import_dialog.is_some()
+            || self.import_report.is_some()
+            || self.notice.is_some()
+            || self.case.arranging
+            || self.paper_open
+    }
+
     fn canvas_input(&mut self, ui: &mut Ui, view: Rect) {
         self.last_view = view;
         let ctx = ui.ctx().clone();
@@ -1605,10 +1732,14 @@ impl PenNotesApp {
         match self.place {
             Some((old_view, old_cols, old_filter)) if (old_view.size() - view.size()).length() > 0.5 || old_cols != cols || old_filter != filtering => {
                 self.cols_now = cols;
-                self.keep_place(old_view, old_cols, old_filter, view);
+                match self.went_back {
+                    Some((place, Some(was))) if was == (vec2(self.scroll_x, self.scroll_y), self.zoom) => self.go_back_to = Some(place),
+                    _ => self.keep_place(old_view, old_cols, old_filter, view),
+                }
             }
             _ => self.cols_now = cols,
         }
+        self.restore_place(view);
         self.place = Some((view, cols, filtering));
         let resp = ui.interact(view, ui.id().with("canvas"), Sense::click_and_drag());
         let (now, dt) = {
@@ -1617,7 +1748,9 @@ impl PenNotesApp {
             self.last_frame_t = t;
             (t, dt)
         };
-        let multi = ctx.multi_touch();
+        // A finger holding a pen of the case is no part of a pinch.
+        let multi = ctx.multi_touch().filter(|_| !self.hold.by_touch());
+        let no_pinch = self.hold.by_touch() && ctx.multi_touch().is_some();
         let (scroll, zoom_delta, ptr, down, pressed, force, modifiers) = ctx.input(|i| {
             let force = i.events.iter().rev().find_map(|e| match e {
                 egui::Event::Touch { force, .. } => *force,
@@ -1635,7 +1768,7 @@ impl PenNotesApp {
         });
         let scale = self.scale_for(view);
         let over_canvas = ptr.map(|p| view.contains(p)).unwrap_or(false);
-        // A menu or window over the pages (the ••• menu, Settings, a dialog), or the pointer on
+        // A menu or window over the pages (a menu, Settings, a dialog), or the pointer on
         // one: scrolling it or touching it must not scroll, zoom or write on the page underneath.
         let covered = input_covered(&ctx);
         if covered {
@@ -1650,8 +1783,8 @@ impl PenNotesApp {
         // themselves (see `pen_only_input`), so egui's is left out there: it would count twice.
         let zoom_at = multi.as_ref().map(|m| m.center_pos).or(ptr).filter(|p| !crate::touch_pointer::is_away(*p));
         let zoom_here = zoom_at.is_some_and(|p| view.contains(p));
-        let pen_only_pinch = self.lib.pen_only && cfg!(target_os = "android") && multi.is_some();
-        if (zoom_delta - 1.0).abs() > 1e-4 && zoom_here && !covered && !pen_only_pinch && !(self.lib.pen_only && (self.pen_touch.is_some() || self.finger_edit.is_some())) {
+        let pen_only_pinch = self.lib.pen_only && on_android() && multi.is_some();
+        if (zoom_delta - 1.0).abs() > 1e-4 && !no_pinch && zoom_here && !covered && !pen_only_pinch && !(self.lib.pen_only && (self.pen_touch.is_some() || self.finger_edit.is_some())) {
             self.zoom_by(view, zoom_delta, zoom_at);
         }
 
@@ -1666,7 +1799,7 @@ impl PenNotesApp {
             self.touch_local(now);
             self.show_toast_for("Pen found: from now on only the pen writes, and fingers scroll.", now, PEN_BANNER_SECS);
         }
-        let pen_only = self.lib.pen_only && cfg!(target_os = "android");
+        let pen_only = self.lib.pen_only && on_android();
         self.finger_taps(&ctx, view, now, covered);
         if pen_only {
             self.pen_only_input(&ctx, view, now, dt, scale);
@@ -1715,18 +1848,20 @@ impl PenNotesApp {
                 }
                 if self.active.is_none() {
                     self.last_pointer = Some(p);
-                    if let Some(id) = self.touch_pointer.owner() {
-                        self.erase_if_pen_erases(id);
-                    }
-                    self.begin(p, view, now);
+                    self.press(self.touch_pointer.owner(), p, view, now);
                     self.note_written(p, now);
                 }
             }
         }
-        // A right click: the menu for what's there (or to paste), as touching and holding does.
+        // A right click: the quick menu. (A selection has its own menu already.)
         if resp.secondary_clicked() && !covered && self.active.is_none() {
             if let Some(p) = ptr {
-                self.long_press(view, p);
+                // (egui also calls a long touch a right click.)
+                if resp.long_touched() {
+                    self.long_press(view, p);
+                } else {
+                    self.right_click(view, p);
+                }
             }
         }
 
@@ -1756,10 +1891,11 @@ impl PenNotesApp {
             if let Some(t) = self.button_eraser.take() {
                 self.tool = t;
             }
+            self.pick_waiting();
         }
 
         // Laser pointer follows the pointer while it is down.
-        if self.tool == Tool::Laser && down && over_canvas {
+        if self.tool == Tool::Laser && down && over_canvas && self.active.is_none() {
             if let Some(p) = ptr {
                 if let Some(page) = self.page_at(view, p) {
                     let xf = self.page_xf(view, page);
@@ -1805,20 +1941,7 @@ impl PenNotesApp {
         self.scroll_x = self.scroll_x.clamp(-spare, spare);
 
         // Keyboard.
-        if self.renaming.is_none()
-            && self.confirm.is_none()
-            && self.exporting.is_none()
-            && self.renaming_folder.is_none()
-            && !self.sync_dialog
-            && self.pdf_picker.is_none()
-            && self.chart_editor.is_none()
-            && self.symbol_pad.is_none()
-            && self.symbol_prompt.is_none()
-            && self.template_picker.is_none()
-            && self.text_editor.is_none()
-            && self.import_dialog.is_none()
-            && self.import_report.is_none()
-        {
+        if !self.typing_elsewhere() {
             let (next, prev, del, esc, undo, redo) = ctx.input(|i| {
                 (
                     i.key_pressed(Key::PageDown) || i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowRight),
@@ -1853,7 +1976,7 @@ impl PenNotesApp {
             }
             if esc {
                 self.selection = None;
-                self.paste_menu = None;
+                self.close_menus();
             }
             // One-key tool shortcuts, when no text field is being typed in.
             if !ctx.egui_wants_keyboard_input() {
@@ -1867,7 +1990,7 @@ impl PenNotesApp {
                         .map(|(_, t)| t)
                 });
                 if let Some(t) = pick {
-                    self.set_tool(t);
+                    self.pick_tool(t);
                 }
             }
             if undo {
@@ -1981,8 +2104,7 @@ impl PenNotesApp {
                             }
                         }
                         self.last_pointer = Some(pos);
-                        self.erase_if_pen_erases(id);
-                        self.begin(pos, view, now);
+                        self.press(Some(id), pos, view, now);
                         self.note_written(pos, now);
                     }
                     egui::TouchPhase::Move => {
@@ -1996,6 +2118,9 @@ impl PenNotesApp {
                     egui::TouchPhase::End | egui::TouchPhase::Cancel => {
                         if self.pen_touch == Some(id) {
                             self.pen_touch = None;
+                            if phase == egui::TouchPhase::Cancel && matches!(self.active, Some(Active::ButtonDown { .. })) {
+                                self.active = None;
+                            }
                             if phase == egui::TouchPhase::End && self.active.is_some() {
                                 self.pen_lifted_at(pos, view);
                             }
@@ -2084,7 +2209,7 @@ impl PenNotesApp {
             self.scroll_x -= pan.x / scale;
             self.fling = -pan.y / scale / dt.max(1e-3);
             self.glide = None;
-            self.paste_menu = None;
+            self.close_menus();
         }
         // Two fingers (or more) moving apart or together zoom, around the point between them.
         // egui only follows a pinch whose fingers drive the pointer, and here fingers on the
@@ -2144,22 +2269,25 @@ impl PenNotesApp {
             || self.text_rects.iter().any(|r| r.contains(pos))
             || self.import_dialog.is_some()
             || self.import_report.is_some()
+            || self.notice.is_some()
             || self.pdf_picker.is_some()
             || self.exporting.is_some()
             || self.confirm.is_some()
             || self.symbols_rect.is_some_and(|r| r.contains(pos))
-            || self.colors_rect.is_some_and(|r| r.contains(pos))
+            || self.on_card(pos)
+            || self.case.arranging
             || self.menu_rects.iter().any(|r| r.contains(pos))
     }
 
     fn begin(&mut self, p: Pos2, view: Rect, now: f64) {
         let tool = self.tool;
-        self.paste_menu = None;
+        self.close_menus();
         // The bookmark ribbon at the top of a page flags it, whatever the tool.
         if let Some(page) = self.ribbon_at(view, p) {
             self.toggle_flag(page, now);
             return;
         }
+        self.hold.stroke_began();
         // The selection's handles reshape it, whatever the tool; with the lasso or the hand,
         // pressing inside it moves it.
         if tool != Tool::Laser && self.grab_selection(p, view, false, now) {
@@ -2244,7 +2372,10 @@ impl PenNotesApp {
 
     fn drag_to(&mut self, p: Pos2, view: Rect, now: f64, dt: f32, force: Option<f32>) {
         self.note_written(p, now);
-        let pressure = self.pressure;
+        if matches!(self.active, Some(Active::ButtonDown { .. })) {
+            return self.drag_button(p, view, now, dt);
+        }
+        let pressure = self.desk.pressure;
         let delta = self.last_pointer.map(|l| p - l).unwrap_or(Vec2::ZERO);
         self.last_pointer = Some(p);
         let (cols, sy, sx, zoom) = (self.cols(), self.scroll_y, self.scroll_x, self.zoom);
@@ -2273,6 +2404,7 @@ impl PenNotesApp {
         let mut ink_join: Option<Option<(usize, Pos2)>> = None;
         let Some(active) = self.active.as_mut() else { return };
         match active {
+            Active::ButtonDown { .. } => {}
             Active::Pan { from, moved, .. } => {
                 *moved |= (p - *from).length() > editing::TAP_SLOP;
             }
@@ -2426,15 +2558,37 @@ impl PenNotesApp {
         if let Some(t) = self.button_eraser.take() {
             self.tool = t;
         }
+        self.pick_waiting();
     }
 
-    /// The pen came down with its eraser end, or with a side button held (TCL's T-Pen, Boox,
-    /// Samsung's S Pen): it erases until it lifts, then the tool goes back.
-    fn erase_if_pen_erases(&mut self, id: u64) {
-        if touch_is_eraser(id) && self.tool != Tool::Eraser {
+    /// The pen, a finger or the mouse comes down on the page. With the pen's side button held
+    /// (TCL's T-Pen, Boox, Samsung's S Pen) see [`Active::ButtonDown`]; with its eraser end it
+    /// erases until it lifts, then the tool goes back.
+    fn press(&mut self, touch: Option<u64>, p: Pos2, view: Rect, now: f64) {
+        if touch.is_some_and(touch_is_side_button) {
+            self.close_menus();
+            self.active = self.page_at(view, p).map(|page| Active::ButtonDown { page, at: p, path: vec![p] });
+            return;
+        }
+        if touch.is_some_and(touch_is_eraser) {
+            self.take_eraser();
+        }
+        self.begin(p, view, now);
+    }
+
+    /// The eraser, until the pen lifts.
+    fn take_eraser(&mut self) {
+        if self.tool != Tool::Eraser {
             self.button_eraser = Some(self.tool);
             self.tool = Tool::Eraser;
         }
+    }
+
+    /// The small menus next to the selection and at the pen go away.
+    fn close_menus(&mut self) {
+        self.paste_menu = None;
+        self.quick_menu = None;
+        self.selection_colors = None;
     }
 
     /// Two fingers tapping the page together undo, three redo.
@@ -2450,7 +2604,7 @@ impl PenNotesApp {
         });
         for (id, phase, pos) in touches {
             // Only Android tells a pen from a finger: elsewhere every touch is a finger.
-            if cfg!(target_os = "android") && !touch_is_finger(id) {
+            if on_android() && !touch_is_finger(id) {
                 self.multi_tap.spoil();
                 self.pen_on_t = now;
                 continue;
@@ -2461,7 +2615,7 @@ impl PenNotesApp {
             let on_ui = phase == egui::TouchPhase::Start && (covered || resting || self.blocked_at(ctx, view, pos));
             let Some(g) = self.multi_tap.touch(id, phase, pos, now, on_ui) else { continue };
             let redo = g == crate::multi_tap::Gesture::Redo;
-            let done = if redo { !self.redo.is_empty() } else { !self.undo.is_empty() };
+            let done = self.undo.has(&self.nb().id, redo);
             // Whatever the fingers began (a scroll, a dot) is no change of its own.
             if matches!(self.active, Some(Active::Pan { .. }) | Some(Active::Ink { .. })) && self.pen_touch.is_none() {
                 self.active = None;
@@ -2482,6 +2636,10 @@ impl PenNotesApp {
         self.last_pointer = None;
         self.join_mark = None;
         match active {
+            Active::ButtonDown { page, at, .. } => {
+                let q = self.page_xf(self.last_view, page).to_page(at);
+                self.open_quick_menu(page, q);
+            }
             Active::Pan { from, at, moved } => {
                 if !moved && now - at < editing::LONG_PRESS {
                     // A tap with the hand selects what's there.
@@ -2775,8 +2933,8 @@ impl PenNotesApp {
     /// What was just pasted is selected, ready to be moved: with a mouse that takes the lasso
     /// (the pen tool would draw instead); in "pen only" mode fingers move it, so the tool stays.
     fn after_paste(&mut self) {
-        if !(self.lib.pen_only && cfg!(target_os = "android")) {
-            self.tool = Tool::Lasso;
+        if !(self.lib.pen_only && on_android()) {
+            self.switch_to(Tool::Lasso);
         }
     }
 
@@ -2884,13 +3042,8 @@ impl PenNotesApp {
             if !rect.intersects(view) {
                 continue;
             }
-            if self.lib.eink {
-                // No shadow on e-ink (a grey smudge there): a thin edge instead.
-                painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, if dark { Color32::from_gray(110) } else { Color32::from_gray(150) }), egui::StrokeKind::Outside);
-            } else {
-                let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 30 }) };
-                painter.add(soft_shadow(shadow).as_shape(rect, CornerRadius::same(2)));
-            }
+            // A thin edge around the sheet.
+            painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, Theme::of(dark).line), egui::StrokeKind::Outside);
             let pp = painter.with_clip_rect(rect.intersect(view));
             self.paint_page_content(&ctx, &pp, &xf, i, false);
             if dark {
@@ -2951,7 +3104,7 @@ impl PenNotesApp {
                     let c = xf.to_screen(b.center().x, b.center().y);
                     if let Some(t) = self.page_at(view, c).filter(|&t| t != sel.page) {
                         let r = self.page_xf(view, t).page_rect();
-                        painter.rect_stroke(r.expand(2.0), 4.0, egui::Stroke::new(2.5, ACCENT), egui::StrokeKind::Outside);
+                        painter.rect_stroke(r.expand(2.0), 0.0, egui::Stroke::new(2.5, accent()), egui::StrokeKind::Outside);
                     }
                 }
             }
@@ -3001,12 +3154,12 @@ impl PenNotesApp {
                     (k, Some(s)) => format!("{} \u{00b7} {:.1} \u{00d7} {:.1} cm", k.name(), cm(s.x), cm(s.y)),
                     (k, None) => k.name().to_owned(),
                 };
-                let font = FontId::proportional(13.5);
+                let font = ui_font(13.5);
                 let galley = painter.layout_no_wrap(text, font, Color32::WHITE);
                 let size = galley.size() + vec2(20.0, 10.0);
                 let mut r = Rect::from_center_size(pen - vec2(0.0, 52.0), size);
                 r = r.translate(vec2((view.min.x + 6.0 - r.min.x).max(0.0) + (view.max.x - 6.0 - r.max.x).min(0.0), (view.min.y + 6.0 - r.min.y).max(0.0)));
-                painter.rect_filled(r, size.y * 0.5, Color32::from_rgba_unmultiplied(28, 28, 36, 215));
+                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(28, 28, 36, 215));
                 painter.galley(r.center() - galley.size() * 0.5, galley, Color32::WHITE);
             }
         }
@@ -3033,14 +3186,14 @@ impl PenNotesApp {
                     let quad = vec![p0, p1, p1 + nrm * w, p0 + nrm * w];
                     painter.add(Shape::convex_polygon(quad, Color32::from_rgba_unmultiplied(120, 120, 128, 70), egui::Stroke::new(1.0, Color32::from_gray(150))));
                     let len_pt = (*end - *start).length();
-                    painter.text(b + nrm * 52.0, Align2::CENTER_CENTER, format!("{:.1} cm", len_pt / 72.0 * 2.54), FontId::proportional(13.0), Color32::from_gray(200));
+                    painter.text(b + nrm * 52.0, Align2::CENTER_CENTER, format!("{:.1} cm", len_pt / 72.0 * 2.54), ui_font(13.0), Color32::from_gray(200));
                 }
                 paint_stroke(&pp, &s, &xf, dark);
             }
             Some(Active::Lasso { page, pts, .. }) => {
                 let xf = self.page_xf(view, *page);
                 let spts: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(p.x, p.y)).collect();
-                dashed_polyline(&painter, &spts, true, egui::Stroke::new(1.5, SELECTION));
+                dashed_polyline(&painter, &spts, true, egui::Stroke::new(1.5, accent()));
             }
             _ => {}
         }
@@ -3104,12 +3257,12 @@ impl PenNotesApp {
                 .and_then(|p| self.page_at(view, p))
                 .unwrap_or(self.current_page(view));
             let r = self.page_xf(view, target).page_rect();
-            painter.rect_filled(r, 0.0, ACCENT.gamma_multiply(0.12));
-            painter.rect_stroke(r.expand(3.0), 6.0, egui::Stroke::new(3.0, ACCENT), egui::StrokeKind::Outside);
+            painter.rect_filled(r, 0.0, accent().gamma_multiply(0.12));
+            painter.rect_stroke(r.expand(3.0), 0.0, egui::Stroke::new(3.0, accent()), egui::StrokeKind::Outside);
             let c = r.intersect(view).center();
             let box_r = Rect::from_center_size(c, vec2(300.0, 46.0));
-            painter.rect_filled(box_r, 23.0, ACCENT);
-            painter.text(c, Align2::CENTER_CENTER, format!("Drop on page {}", target + 1), FontId::proportional(16.0), Color32::WHITE);
+            painter.rect_filled(box_r, 0.0, accent());
+            painter.text(c, Align2::CENTER_CENTER, format!("Drop on page {}", target + 1), ui_font(16.0), on_accent());
         }
     }
 
@@ -3217,11 +3370,8 @@ impl PenNotesApp {
         let Some(after) = crate::tidy::tidy(&before, self.lib.notebooks[nb].pattern) else { return false };
         self.lib.notebooks[nb].pages[page] = after;
         self.tidy_anim = Some((self.lib.notebooks[nb].id.clone(), page, before.clone(), now));
-        self.undo.push(UndoEntry { notebook: nb, pages: vec![(page, before)] });
-        if self.undo.len() > MAX_UNDO {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
+        let id = self.lib.notebooks[nb].id.clone();
+        self.undo.push(UndoEntry { notebook: id, pages: vec![(page, before)] });
         self.dirty = true;
         self.last_change = now;
         self.sync_dirty = true;
@@ -3241,7 +3391,7 @@ impl PenNotesApp {
             let d = self.template_drawing(&t);
             crate::diagram::paint(painter, &d, xf.page_rect().min, xf.scale, vec2(PAGE_W, PAGE_H), None, dark);
         } else {
-            paint_page_background(painter, xf, &self.lib.notebooks[nb_idx], dark, thumbnail);
+            paint_page_background(painter, xf, &self.lib.notebooks[nb_idx], dark, thumbnail, self.desk.margin);
         }
         if let Some(bg) = self.lib.notebooks[nb_idx].pages[page].background.clone() {
             let r = xf.rect_to_screen(bg.rect());
@@ -3402,330 +3552,18 @@ impl PenNotesApp {
 
     // ------------------------------------------------------------------ bars
 
-    fn top_bar(&mut self, ui: &mut Ui, view: Option<Rect>) {
-        let dark = self.lib.dark_mode;
-        let now = ui.ctx().input(|i| i.time);
-        let fg = fg_color(dark);
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if icon_button(ui, false, "Back to notebooks", fg, draw_chevron_left).clicked() {
-                self.screen = Screen::Library;
-                self.selection = None;
-            }
-            if icon_button(ui, self.show_sidebar, "Show / hide pages", fg, draw_sidebar_icon).clicked() {
-                self.show_sidebar = !self.show_sidebar;
-            }
-            ui.add_space(8.0);
-            // Title: notebook name, then where it is and which page is in view.
-            let right_w = 264.0;
-            let avail = ui.available_width();
-            let (title_rect, _) = ui.allocate_exact_size(vec2((avail - right_w).max(60.0), 44.0), Sense::hover());
-            let n = self.nb().pages.len();
-            let page = view.map(|v| self.current_page(v)).unwrap_or(0);
-            let page_no = page + 1;
-            let mut sub = if self.filtering() {
-                let pair = self.slot_of(page).and_then(|s| self.page_in_slot(s + 1)).filter(|_| self.cols() == 2);
-                match pair {
-                    Some(q) => format!("Flagged pages {}, {} of {}", page_no, q + 1, n),
-                    None => format!("Flagged page {page_no} of {n}"),
-                }
-            } else if self.cols() == 2 && page_no < n {
-                format!("Pages {}–{} of {}", page_no, page_no + 1, n)
-            } else {
-                format!("Page {page_no} of {n}")
-            };
-            if let Some(f) = self.nb().folder.clone() {
-                sub = format!("{}  ·  {sub}", self.lib.folder_path(&f));
-            }
-            let painter = ui.painter().with_clip_rect(title_rect);
-            painter.text(title_rect.left_center() - vec2(0.0, 9.0), Align2::LEFT_CENTER, &self.nb().name, FontId::proportional(16.5), fg);
-            painter.text(title_rect.left_center() + vec2(0.0, 11.0), Align2::LEFT_CENTER, sub, FontId::proportional(12.5), dim_color(dark));
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let more = icon_button(ui, false, "More", fg, draw_more);
-                egui::Popup::menu(&more).show(|ui| self.more_menu(ui, now, view));
-                let plus = icon_button(ui, false, "New page after this one (hold for templates)", fg, draw_plus);
-                if plus.clicked() {
-                    self.add_page(view, now);
-                }
-                plus.context_menu(|ui| {
-                    if ui.button("Add pages from a template\u{2026}").clicked() {
-                        ui.close();
-                        let after = view.map(|v| self.current_page(v)).unwrap_or(0);
-                        self.open_template_picker(PickerMode::AddPages { after });
-                    }
-                });
-                let charts = icon_button(ui, self.chart_editor.is_some(), "Insert a chart (Bode, phase portrait, graph\u{2026})", fg, draw_chart_icon);
-                egui::Popup::menu(&charts).show(|ui| {
-                    ui.set_min_width(300.0);
-                    ui.label(egui::RichText::new("INSERT A CHART").size(11.0).strong().color(dim_color(dark)));
-                    for k in crate::diagram::Kind::ALL {
-                        let text = egui::RichText::new(k.name()).strong();
-                        let resp = ui.add(egui::Button::new(text).frame(false).min_size(vec2(280.0, 0.0)));
-                        ui.label(egui::RichText::new(k.blurb()).small().color(dim_color(dark)));
-                        if resp.clicked() {
-                            ui.close();
-                            self.insert_chart(k, now);
-                        }
-                    }
-                    ui.separator();
-                    ui.label(egui::RichText::new("Charts stay editable: tap one twice with the lasso.").small().color(dim_color(dark)));
-                });
-                if icon_button(ui, self.symbols_open, "My symbols", fg, draw_sigma_icon).clicked() {
-                    self.symbols_open = !self.symbols_open;
-                }
-                separator_v(ui, dark);
-                let can_redo = !self.redo.is_empty();
-                if icon_button(ui, false, "Redo (Shift+Cmd+Z)", if can_redo { fg } else { dim_color(dark) }, |p, r, c| draw_undo(p, r, c, true)).clicked() {
-                    self.undo_redo(true, now);
-                }
-                let can_undo = !self.undo.is_empty();
-                if icon_button(ui, false, "Undo (Cmd+Z)", if can_undo { fg } else { dim_color(dark) }, |p, r, c| draw_undo(p, r, c, false)).clicked() {
-                    self.undo_redo(false, now);
-                }
-            });
-        });
-    }
-
     fn add_page(&mut self, view: Option<Rect>, now: f64) {
         let cur = view.map(|v| self.current_page(v)).unwrap_or(0);
         let at = (cur + 1).min(self.nb().pages.len());
         // A page after a planner page shows the next day, week or month; other layouts repeat.
         let template = self.nb().pages.get(cur).and_then(|p| p.template).map(|t| t.next());
         self.nb_mut().pages.insert(at, Page { template, ..Default::default() });
-        self.undo.clear();
-        self.redo.clear();
+        let id = self.nb().id.clone();
+        self.undo.forget(&id);
         self.selection = None;
         self.touch(now);
         self.go_to_page(at, now);
         self.show_toast(format!("Page {} added", at + 1), now);
-    }
-
-    fn more_menu(&mut self, ui: &mut Ui, now: f64, view: Option<Rect>) {
-        ui.set_min_width(240.0);
-        // A short screen (a phone, a tablet held sideways) doesn't fit the whole menu: it scrolls.
-        let max_h = (ui.ctx().content_rect().height() - 90.0).max(160.0);
-        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([true, true]).show(ui, |ui| self.more_menu_items(ui, now, view));
-    }
-
-    fn more_menu_items(&mut self, ui: &mut Ui, now: f64, view: Option<Rect>) {
-        let head = |ui: &mut Ui, text: &str| {
-            ui.label(egui::RichText::new(text.to_uppercase()).size(11.0).strong().color(dim_color(ui.visuals().dark_mode)));
-        };
-        head(ui, "View");
-        let mut layout = self.lib.layout;
-        ui.radio_value(&mut layout, Layout::OnePage, "One page");
-        ui.radio_value(&mut layout, Layout::TwoPages, "Two pages side by side").on_hover_text("While the screen is wider than tall");
-        if layout != self.lib.layout {
-            // The page in view stays in view (see `keep_place`).
-            self.lib.layout = layout;
-            self.scroll_x = 0.0;
-            self.glide = None;
-            self.touch_local(now);
-        }
-        #[cfg(target_os = "android")]
-        if self.lib.eink {
-            if crate::android_eink::can_refresh() && ui.button("Refresh the screen").on_hover_text("Wipes away the shadows of earlier pictures (the screen flashes once)").clicked() {
-                ui.close();
-                self.eink_refreshed = f64::MIN;
-                self.eink_refresh(now);
-            }
-        }
-        if ui.button("Reset zoom").clicked() {
-            self.zoom = 1.0;
-            self.scroll_x = 0.0;
-        }
-        ui.separator();
-        head(ui, "Page background");
-        ui.horizontal(|ui| {
-            for (pat, name) in [(Pattern::Blank, "Blank"), (Pattern::Lines, "Lines"), (Pattern::Grid, "Grid"), (Pattern::Dots, "Dots")] {
-                if ui.selectable_label(self.nb().pattern == pat, name).clicked() {
-                    self.nb_mut().pattern = pat;
-                    self.touch(now);
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            for (c, name) in PAGE_COLORS {
-                let sel = self.nb().page_color == c;
-                let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                ui.painter().circle_filled(r.center(), 11.0, display_color(c, self.lib.dark_mode));
-                ui.painter().circle_stroke(
-                    r.center(),
-                    11.0,
-                    egui::Stroke::new(if sel { 2.5 } else { 1.0 }, if sel { ACCENT } else { Color32::from_gray(120) }),
-                );
-                if resp.on_hover_text(name).clicked() {
-                    self.nb_mut().page_color = c;
-                    self.touch(now);
-                }
-            }
-        });
-        ui.small("Applies to every page of this notebook.");
-        ui.separator();
-        head(ui, "Page");
-        let cur_page = view.map(|v| self.current_page(v)).unwrap_or(0);
-        let flagged = self.nb().pages.get(cur_page).is_some_and(|p| p.flagged);
-        if ui.button(if flagged { format!("Remove the flag from page {}", cur_page + 1) } else { format!("Flag page {}", cur_page + 1) }).on_hover_text("Or tap the ribbon at the top of the page").clicked() {
-            ui.close();
-            self.toggle_flag(cur_page, now);
-        }
-        let mut only = self.filtering();
-        if ui.checkbox(&mut only, "Show only flagged pages").changed() {
-            self.set_flagged_only(only, now);
-        }
-        if ui.button("Layout of this page\u{2026}").on_hover_text("Cornell notes, planners, to-do lists, music paper\u{2026}").clicked() {
-            ui.close();
-            self.open_template_picker(PickerMode::ChangePage { page: cur_page });
-        }
-        if ui.button("Add pages from a template\u{2026}").clicked() {
-            ui.close();
-            self.open_template_picker(PickerMode::AddPages { after: cur_page });
-        }
-        if ui.button("Add a text box").on_hover_text("Typed text; double-tap it with the lasso to change it").clicked() {
-            ui.close();
-            self.add_text_box(cur_page);
-        }
-        if ui.button("Tidy this page").on_hover_text("Level crooked lines, line them up and space them evenly").clicked() {
-            ui.close();
-            let nb = self.lib.current;
-            if self.tidy_page(nb, cur_page, now) {
-                self.show_toast_for("Page tidied \u{00b7} Undo puts it back", now, 2.4);
-            } else {
-                self.show_toast_for("This page is already tidy", now, 1.6);
-            }
-        }
-        ui.separator();
-        head(ui, "Notebook");
-        if ui.button("Insert PDF pages…").clicked() {
-            let after = view.map(|v| self.current_page(v)).unwrap_or(0);
-            let target = crate::pdf_import::Target::Insert { notebook: self.nb().id.clone(), after };
-            ui.close();
-            self.choose_pdf(target, now);
-        }
-        if ui.button("Insert spreadsheet…").clicked() {
-            let after = view.map(|v| self.current_page(v)).unwrap_or(0);
-            let target = crate::pdf_import::Target::Insert { notebook: self.nb().id.clone(), after };
-            ui.close();
-            self.choose_spreadsheet(target, now);
-        }
-        if ui.button("Export PDF…").clicked() {
-            let cur = view.map(|v| self.current_page(v)).unwrap_or(0);
-            self.exporting = Some((crate::pdf::PdfOptions { background_color: true, background_pattern: true }, cur));
-            self.export_name = self.nb().name.clone();
-            ui.close();
-        }
-        #[cfg(not(target_os = "android"))]
-        if let Some(path) = self.last_pdf.clone() {
-            if ui.button("Open last PDF").clicked() {
-                crate::pdf::open_on_computer(&path, false);
-                ui.close();
-            }
-            if ui.button(if cfg!(target_os = "macos") { "Show last PDF in Finder" } else { "Show last PDF in its folder" }).clicked() {
-                crate::pdf::open_on_computer(&path, true);
-                ui.close();
-            }
-        }
-        if ui.button("Rename notebook…").clicked() {
-            self.renaming = Some((self.lib.current, self.nb().name.clone()));
-            ui.close();
-        }
-        if let Some(v) = view {
-            let cur = self.current_page(v);
-            if ui.button(format!("Clear page {}", cur + 1)).clicked() {
-                self.confirm = Some(Confirm::ClearPage(cur));
-                ui.close();
-            }
-            if ui.button(format!("Delete page {}", cur + 1)).clicked() {
-                self.confirm = Some(Confirm::DeletePage(cur));
-                ui.close();
-            }
-        }
-        ui.separator();
-        if ui.button("Settings\u{2026}").on_hover_text("Dark mode, e-ink screen, pen, scribble to erase, tidying").clicked() {
-            ui.close();
-            self.settings_open = true;
-        }
-    }
-
-    /// The toolbar takes two rows (tools and colours, then the tool's options) when one row
-    /// wouldn't fit: a tablet held upright, a narrow window.
-    fn toolbar_two_rows(&self, ctx: &egui::Context) -> bool {
-        ctx.content_rect().width() < TOOLBAR_ONE_ROW_WIDTH
-    }
-
-    /// The tool buttons; the picked one sits on a soft background.
-    fn tool_buttons(&mut self, ui: &mut Ui) {
-        let dark = self.lib.dark_mode;
-        let t = Theme::of(dark);
-        for tool in ALL_TOOLS {
-            let tip = match tool {
-                Tool::Hand => "Hand: scroll, and tap to select (V)",
-                Tool::Pen => "Pen (P)",
-                Tool::Highlighter => "Highlighter (H)",
-                Tool::Eraser => "Eraser (E)",
-                Tool::Lasso => "Lasso: circle things to select them (L)",
-                Tool::Text => "Text: tap the page and type (T)",
-                Tool::Laser => "Laser pointer (K)",
-                Tool::Ruler => "Ruler: straight lines (R)",
-            };
-            let pen_c = display_color(self.pen_color, dark);
-            let hl_c = display_color(self.hl_color, dark);
-            let brush = self.pen_brush;
-            if icon_button_ex(ui, self.tool == tool, tip, t.fg, |p, r, _c| icons::draw_tool_icon(p, r, tool, pen_c, hl_c, brush, dark)).clicked() {
-                self.set_tool(tool);
-            }
-        }
-    }
-
-    /// The toolbar: a floating pill with the tools, the colours and the picked tool's options.
-    /// Nothing in it moves when the tool changes: its left end is placed for its widest
-    /// contents (the tools stay right under the pen) and the rest just shows at once.
-    fn tool_bar(&mut self, ui: &mut Ui, two_rows: bool) {
-        let dark = self.lib.dark_mode;
-        let now = ui.ctx().input(|i| i.time);
-        let tools_w = ALL_TOOLS.len() as f32 * 40.0;
-        let most_colours = PEN_COLORS.len().max(HIGHLIGHTER_COLORS.len());
-        if two_rows {
-            // Tools and as many colours as fit, then the tool's options below.
-            let max_swatches = (((ui.available_width() - 470.0) / 32.0).floor().max(2.0)) as usize;
-            // Each row gets half the height: a row that took it all pushed the second one out
-            // of the bar, so the pen's kinds and sizes couldn't be reached on an upright tablet.
-            let band = ((ui.available_height() - 6.0) / 2.0).max(0.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add_space(1.0);
-                let widest = tools_w + 34.0 + most_colours.min(max_swatches) as f32 * 30.0 + 40.0;
-                pill_row(ui, widest, band, dark, |ui| {
-                    self.tool_buttons(ui);
-                    ui.add_space(6.0);
-                    separator_v(ui, dark);
-                    ui.add_space(6.0);
-                    self.color_row(ui, now, max_swatches);
-                });
-                ui.add_space(5.0);
-                if self.options_width() > 0.0 {
-                    let widest = self.options_width() + 20.0;
-                    pill_row(ui, widest, band, dark, |ui| self.tool_options(ui));
-                }
-            });
-            return;
-        }
-        let most_options = ALL_TOOLS.iter().map(|t| options_width_of(*t)).fold(0.0, f32::max);
-        let widest = tools_w + 34.0 + most_colours as f32 * 30.0 + 40.0 + 34.0 + most_options + 20.0;
-        pill_row(ui, widest, ui.available_height(), dark, |ui| {
-            self.tool_buttons(ui);
-            ui.add_space(6.0);
-            separator_v(ui, dark);
-            ui.add_space(6.0);
-            self.color_row(ui, now, usize::MAX);
-            if self.options_width() > 0.0 {
-                ui.add_space(6.0);
-                separator_v(ui, dark);
-                ui.add_space(6.0);
-                self.tool_options(ui);
-            }
-        });
     }
 
     fn set_tool(&mut self, tool: Tool) {
@@ -3737,523 +3575,23 @@ impl PenNotesApp {
         self.tool = tool;
     }
 
-    fn options_width(&self) -> f32 {
-        options_width_of(self.tool)
-    }
-
-    fn tool_options(&mut self, ui: &mut Ui) {
-        let dark = self.lib.dark_mode;
-        let fg = fg_color(dark);
-        match self.tool {
-            Tool::Pen => {
-                for (b, tip) in [(Brush::Felt, "Felt pen"), (Brush::Fountain, "Fountain pen"), (Brush::Brush, "Brush")] {
-                    let col = display_color(self.pen_color, dark);
-                    if icon_button(ui, self.pen_brush == b, tip, fg, |p, r, _c| draw_brush_sample(p, r, b, col)).clicked() {
-                        self.pen_brush = b;
-                    }
-                }
-                ui.add_space(8.0);
-                thickness_row(ui, &mut self.pen_step, fg, dark);
-            }
-            Tool::Ruler => thickness_row(ui, &mut self.pen_step, fg, dark),
-            Tool::Highlighter => thickness_row(ui, &mut self.hl_step, fg, dark),
-            Tool::Eraser => {
-                ui.selectable_value(&mut self.eraser_mode, EraserMode::Stroke, "Stroke");
-                ui.selectable_value(&mut self.eraser_mode, EraserMode::Precise, "Precise");
-                ui.add_space(8.0);
-                thickness_row(ui, &mut self.eraser_step, fg, dark);
-            }
-            Tool::Lasso => {
-                // Cut, Copy, Paste and the rest are in the menu next to the selection (touch and
-                // hold the page, or right-click it, to paste).
-                ui.selectable_value(&mut self.lasso_mode, LassoMode::Freehand, "Freehand");
-                ui.selectable_value(&mut self.lasso_mode, LassoMode::Rectangle, "Rectangle");
-            }
-            Tool::Laser => {
-                ui.selectable_value(&mut self.laser_mode, LaserMode::Dot, "Dot");
-                ui.selectable_value(&mut self.laser_mode, LaserMode::Trail, "Trail");
-            }
-            Tool::Text => {
-                for (size, tip, px) in text_cards::TEXT_SIZES {
-                    let picked = (self.text_size - size).abs() < 0.1;
-                    let glyph = move |p: &Painter, r: Rect, c: Color32| {
-                        p.text(r.center() + vec2(0.0, 1.0), egui::Align2::CENTER_CENTER, "A", FontId::proportional(px), c);
-                    };
-                    if icon_button(ui, picked, tip, fg, glyph).clicked() {
-                        self.text_size = size;
-                        if let Some(ed) = self.text_editor.as_mut() {
-                            ed.size = size;
-                            ed.focus = true;
-                        }
-                    }
-                }
-            }
-            Tool::Hand => {}
-        }
-    }
-
-    fn sidebar(&mut self, ui: &mut Ui, view: Rect) {
-        let ctx = ui.ctx().clone();
-        let dark = self.lib.dark_mode;
-        let now = ctx.input(|i| i.time);
-        let cur = self.current_page(view);
-        let n = self.nb().pages.len();
-        let t = Theme::of(dark);
-        let filtering = self.filtering();
-        let flagged = self.nb().pages.iter().filter(|p| p.flagged).count();
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add_space(14.0);
-            ui.label(egui::RichText::new(if filtering { "FLAGGED" } else { "PAGES" }).size(11.0).strong().color(if filtering { FLAG_COLOR } else { t.dim }));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(6.0);
-                let tip = if filtering {
-                    "Show all pages"
-                } else if flagged == 0 {
-                    "Show only flagged pages (tap the ribbon at the top of a page to flag it)"
-                } else {
-                    "Show only flagged pages"
-                };
-                let c = if filtering { FLAG_COLOR } else if flagged == 0 { t.dim.gamma_multiply(0.6) } else { t.fg };
-                if icon_button(ui, filtering, tip, c, draw_ribbon_icon).clicked() {
-                    self.set_flagged_only(!filtering, now);
-                }
-                ui.label(egui::RichText::new(if filtering { format!("{flagged} of {n}") } else { format!("{n}") }).size(11.0).color(t.dim));
-            });
-        });
-        let cols = self.cols();
-        let shown: Vec<usize> = (0..n).filter(|&i| self.slot_of(i).is_some()).collect();
-        let cur_slot = self.slot_of(cur).unwrap_or(0);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let w = (ui.available_width() - 24.0).max(60.0);
-            let scale = w / PAGE_W;
-            let h = PAGE_H * scale;
-            for (slot, &i) in shown.iter().enumerate() {
-                let (outer, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h + 30.0), Sense::click());
-                let showing = slot >= cur_slot && slot < cur_slot + cols;
-                let page_rect = Rect::from_min_size(pos2(outer.center().x - w / 2.0, outer.top() + 6.0), vec2(w, h));
-                if ui.is_rect_visible(page_rect) {
-                    let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 28 }) };
-                    ui.painter().add(soft_shadow(shadow).as_shape(page_rect, CornerRadius::same(3)));
-                    let xf = Xf { origin: page_rect.min, scale };
-                    let p = ui.painter_at(page_rect);
-                    self.paint_page_content(&ctx, &p, &xf, i, true);
-                    if showing {
-                        ui.painter().rect_stroke(page_rect, 4.0, egui::Stroke::new(2.5, ACCENT), egui::StrokeKind::Outside);
-                    } else if resp.hovered() {
-                        ui.painter().rect_stroke(page_rect, 4.0, egui::Stroke::new(1.5, t.dim), egui::StrokeKind::Outside);
-                    }
-                    if self.nb().pages[i].flagged {
-                        let r = Rect::from_min_size(pos2(page_rect.right() - 20.0, page_rect.top() - 3.0), vec2(10.0, 17.0));
-                        draw_ribbon(ui.painter(), r, Some(FLAG_COLOR), egui::Stroke::NONE);
-                    }
-                }
-                let (num_c, num_font) = if showing { (t.accent_text, FontId::proportional(12.5)) } else { (t.dim, FontId::proportional(12.0)) };
-                ui.painter().text(pos2(outer.center().x, page_rect.bottom() + 13.0), Align2::CENTER_CENTER, format!("{}", i + 1), num_font, num_c);
-                if resp.clicked() {
-                    self.go_to_page(i, now);
-                }
-                resp.context_menu(|ui| {
-                    let flag = if self.nb().pages[i].flagged { "Remove flag" } else { "Flag page" };
-                    if ui.button(flag).clicked() {
-                        ui.close();
-                        self.toggle_flag(i, now);
-                    }
-                    if ui.button("Page layout\u{2026}").clicked() {
-                        ui.close();
-                        self.open_template_picker(PickerMode::ChangePage { page: i });
-                    }
-                    if ui.button("Add pages after this one\u{2026}").clicked() {
-                        ui.close();
-                        self.open_template_picker(PickerMode::AddPages { after: i });
-                    }
-                    if ui.button("Clear page").clicked() {
-                        self.confirm = Some(Confirm::ClearPage(i));
-                        ui.close();
-                    }
-                    if ui.button("Delete page").clicked() {
-                        self.confirm = Some(Confirm::DeletePage(i));
-                        ui.close();
-                    }
-                });
-            }
-            ui.add_space(6.0);
-            ui.vertical_centered(|ui| {
-                if ui.button("+  New page").clicked() {
-                    let at = self.nb().pages.len();
-                    let template = self.nb().pages.last().and_then(|p| p.template).map(|t| t.next());
-                    self.nb_mut().pages.push(Page { template, ..Default::default() });
-                    self.touch(now);
-                    self.go_to_page(at, now);
-                }
-            });
-            ui.add_space(10.0);
-        });
-    }
-
-    fn library(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let dark = self.lib.dark_mode;
-        let now = ctx.input(|i| i.time);
-        let fg = fg_color(dark);
-        let dim = dim_color(dark);
-        if self.folder_view.as_ref().is_some_and(|f| self.lib.folder(f).is_none()) {
-            self.folder_view = None;
-        }
-        let here = self.folder_view.clone();
-        let mut action: Option<LibAction> = None;
-
-        // Header: where we are (Notebooks › School › Maths) and the buttons.
-        let t = Theme::of(dark);
-        let buttons_id = ui.scope_id().with("library-buttons-width");
-        let buttons_w: f32 = ctx.data(|d| d.get_temp(buttons_id)).unwrap_or(400.0);
-        let mut buttons_below = false;
-        ui.add_space(22.0);
-        ui.horizontal(|ui| {
-            ui.add_space(20.0);
-            let wide = ctx.content_rect().width() >= 760.0;
-            let open = self.lib_sidebar.unwrap_or(wide);
-            if icon_button(ui, false, if open { "Hide folders" } else { "Show folders" }, fg, |p, r, c| {
-                for k in 0..3 {
-                    let y = r.top() + 5.0 + k as f32 * 6.0;
-                    p.line_segment([pos2(r.left() + 2.0, y), pos2(r.right() - 2.0 - if k == 1 { 5.0 } else { 0.0 }, y)], egui::Stroke::new(1.8, c));
-                }
-            })
-            .clicked()
-            {
-                self.lib_sidebar = Some(!open);
-            }
-            ui.add_space(8.0);
-            let mut crumbs: Vec<(Option<String>, String)> = Vec::new();
-            let mut cur = here.clone();
-            while let Some(c) = cur {
-                let Some(f) = self.lib.folder(&c) else { break };
-                crumbs.push((Some(c.clone()), f.name.clone()));
-                cur = f.parent.clone();
-                if crumbs.len() > 64 {
-                    break;
-                }
-            }
-            crumbs.push((None, "Notebooks".into()));
-            crumbs.reverse();
-            if self.show_recent {
-                crumbs = vec![(None, "Recent".into())];
-            }
-            let n = crumbs.len();
-            for (k, (id, name)) in crumbs.into_iter().enumerate() {
-                let last = k + 1 == n;
-                if k > 0 {
-                    ui.label(egui::RichText::new("/").size(22.0).color(dim));
-                }
-                let text = if last {
-                    egui::RichText::new(name).size(28.0).strong().color(fg)
-                } else {
-                    egui::RichText::new(name).size(22.0).color(t.accent_text)
-                };
-                let r = ui.add(egui::Label::new(egui::WidgetText::from(text)).truncate().sense(Sense::click()));
-                if !last && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    action = Some(LibAction::OpenFolder(id));
-                }
-            }
-            // The buttons go on a row of their own when they don't fit next to the title (a
-            // tablet held upright, a narrow window).
-            buttons_below = ui.available_width() < buttons_w;
-            if !buttons_below {
-                let w = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| library_buttons(ui, &mut action)).inner;
-                ctx.data_mut(|d| d.insert_temp(buttons_id, w));
-            }
-        });
-        if buttons_below {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let w = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| library_buttons(ui, &mut action)).inner;
-                ctx.data_mut(|d| d.insert_temp(buttons_id, w));
-            });
-        }
-        // How much is here.
-        {
-            let nf = self.lib.folders.iter().filter(|f| f.parent == here).count();
-            let nn = self.lib.notebooks.iter().filter(|n| n.folder == here).count();
-            let mut parts = Vec::new();
-            if nn > 0 {
-                parts.push(format!("{nn} notebook{}", if nn == 1 { "" } else { "s" }));
-            }
-            if nf > 0 {
-                parts.push(format!("{nf} folder{}", if nf == 1 { "" } else { "s" }));
-            }
-            if !parts.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.add_space(34.0);
-                    ui.label(egui::RichText::new(parts.join("  ·  ")).color(dim));
-                });
-            }
-        }
-        ui.add_space(18.0);
-
-        let mut folders: Vec<usize> = (0..self.lib.folders.len()).filter(|&i| self.lib.folders[i].parent == here).collect();
-        folders.sort_by_key(|&i| self.lib.folders[i].name.to_lowercase());
-        let mut notebooks: Vec<usize> = (0..self.lib.notebooks.len()).filter(|&i| self.lib.notebooks[i].folder == here).collect();
-        if self.show_recent {
-            folders.clear();
-            notebooks = (0..self.lib.notebooks.len()).collect();
-            notebooks.sort_by_key(|&i| std::cmp::Reverse(self.lib.notebooks[i].modified));
-            notebooks.truncate(24);
-        }
-        let items: Vec<LibItem> = folders.iter().map(|&i| LibItem::Folder(i)).chain(notebooks.iter().map(|&i| LibItem::Notebook(i))).collect();
-        let targets = self.folder_targets();
-
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let card_w = 168.0;
-            let gap = 32.0;
-            let page_h = card_w * PAGE_H / PAGE_W;
-            let card_h = page_h + 58.0;
-            let per_row = (((ui.available_width() - 64.0 + gap) / (card_w + gap)).floor() as usize).max(1);
-            for row in 0..items.len().div_ceil(per_row) {
-                ui.horizontal(|ui| {
-                    ui.add_space(32.0);
-                    for k in 0..per_row {
-                        let Some(item) = items.get(row * per_row + k) else { break };
-                        let (r, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let hov = shown(resp.hovered());
-                        let press = shown(resp.is_pointer_button_down_on());
-                        let lift = -4.0 * hov + 2.0 * press;
-                        let page_r = Rect::from_min_size(r.min + vec2(0.0, lift), vec2(card_w, page_h));
-                        match *item {
-                            LibItem::Folder(fi) => {
-                                let f = self.lib.folders[fi].clone();
-                                let inside_f = self.lib.folders.iter().filter(|g| g.parent.as_deref() == Some(f.id.as_str())).count();
-                                let inside_n = self.lib.notebooks.iter().filter(|n| n.folder.as_deref() == Some(f.id.as_str())).count();
-                                draw_folder_card(ui.painter(), page_r, dark, hov, home::folder_color(&f.id, dark));
-                                ui.painter().text(pos2(r.left() + 2.0, r.top() + page_h + 18.0), Align2::LEFT_CENTER, &f.name, FontId::proportional(15.0), fg);
-                                let mut what = Vec::new();
-                                if inside_n > 0 {
-                                    what.push(format!("{inside_n} notebook{}", if inside_n == 1 { "" } else { "s" }));
-                                }
-                                if inside_f > 0 {
-                                    what.push(format!("{inside_f} folder{}", if inside_f == 1 { "" } else { "s" }));
-                                }
-                                let what = if what.is_empty() { "Empty".to_owned() } else { what.join(" · ") };
-                                ui.painter().text(pos2(r.left() + 2.0, r.top() + page_h + 38.0), Align2::LEFT_CENTER, what, FontId::proportional(12.0), dim);
-                                if resp.clicked() {
-                                    action = Some(LibAction::OpenFolder(Some(f.id.clone())));
-                                }
-                                resp.context_menu(|ui| {
-                                    if ui.button("Open").clicked() {
-                                        action = Some(LibAction::OpenFolder(Some(f.id.clone())));
-                                        ui.close();
-                                    }
-                                    if ui.button("Rename").clicked() {
-                                        self.renaming_folder = Some((f.id.clone(), f.name.clone()));
-                                        ui.close();
-                                    }
-                                    ui.menu_button("Move", |ui| {
-                                        ui.label(egui::RichText::new("Select folder").strong());
-                                        for (target, label) in &targets {
-                                            let bad = target.as_deref().is_some_and(|t| self.lib.is_inside(t, &f.id)) || *target == f.parent;
-                                            if ui.add_enabled(!bad, egui::Button::new(label)).clicked() {
-                                                action = Some(LibAction::MoveFolder(f.id.clone(), target.clone()));
-                                                ui.close();
-                                            }
-                                        }
-                                    });
-                                    if ui.button("Delete").clicked() {
-                                        self.confirm = Some(Confirm::DeleteFolder(f.id.clone()));
-                                        ui.close();
-                                    }
-                                });
-                            }
-                            LibItem::Notebook(i) => {
-                                let hovered = hov > 0.5;
-                                let shadow = egui::epaint::Shadow {
-                                    offset: [0, (4.0 + 6.0 * hov) as i8],
-                                    blur: (14.0 + 12.0 * hov) as u8,
-                                    spread: 0,
-                                    color: Color32::from_black_alpha(if dark { 150 } else { (32.0 + 18.0 * hov) as u8 }),
-                                };
-                                ui.painter().add(soft_shadow(shadow).as_shape(page_r, CornerRadius::same(6)));
-                                let prev_current = self.lib.current;
-                                self.lib.current = i;
-                                let xf = Xf { origin: page_r.min, scale: card_w / PAGE_W };
-                                let p = ui.painter_at(page_r);
-                                self.paint_page_content(&ctx, &p, &xf, 0, true);
-                                self.lib.current = prev_current;
-                                // Rounded corners over the square page picture, a spine on the left.
-                                ui.painter().rect_stroke(page_r.expand(3.0), 9.0, egui::Stroke::new(6.0, t.desk), egui::StrokeKind::Inside);
-                                let spine = Rect::from_min_max(page_r.min, pos2(page_r.left() + 5.0, page_r.bottom()));
-                                ui.painter().rect_filled(spine, CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, ACCENT.gamma_multiply(0.85));
-                                if hov > 0.0 {
-                                    ui.painter().rect_stroke(page_r, 6.0, egui::Stroke::new(2.0, ACCENT.gamma_multiply(hov)), egui::StrokeKind::Outside);
-                                }
-                                let _ = hovered;
-                                let nb = &self.lib.notebooks[i];
-                                let name_font = FontId::proportional(15.0);
-                                let name = ui.painter().layout(nb.name.clone(), name_font, fg, card_w - 4.0);
-                                let name_pos = pos2(r.left() + 2.0, r.top() + page_h + 9.0);
-                                ui.painter().with_clip_rect(Rect::from_min_size(name_pos, vec2(card_w, 20.0))).galley(name_pos, name, fg);
-                                let pages = nb.pages.len();
-                                ui.painter().text(
-                                    pos2(r.left() + 2.0, r.top() + page_h + 38.0),
-                                    Align2::LEFT_CENTER,
-                                    format!("{pages} page{}  ·  {}", if pages == 1 { "" } else { "s" }, ago(nb.modified)),
-                                    FontId::proportional(12.0),
-                                    dim,
-                                );
-                                let in_folder = nb.folder.clone();
-                                if resp.clicked() {
-                                    action = Some(LibAction::OpenNotebook(i));
-                                }
-                                resp.context_menu(|ui| {
-                                    if ui.button("Rename").clicked() {
-                                        self.renaming = Some((i, self.lib.notebooks[i].name.clone()));
-                                        ui.close();
-                                    }
-                                    if ui.button("Duplicate").clicked() {
-                                        action = Some(LibAction::Duplicate(i));
-                                        ui.close();
-                                    }
-                                    ui.menu_button("Move", |ui| {
-                                        ui.label(egui::RichText::new("Select folder").strong());
-                                        for (target, label) in &targets {
-                                            if ui.add_enabled(*target != in_folder, egui::Button::new(label)).clicked() {
-                                                action = Some(LibAction::MoveNotebook(i, target.clone()));
-                                                ui.close();
-                                            }
-                                        }
-                                    });
-                                    if ui.button("Delete").clicked() {
-                                        self.confirm = Some(Confirm::DeleteNotebook(i));
-                                        ui.close();
-                                    }
-                                });
-                            }
-                        }
-                        ui.add_space(gap - ui.spacing().item_spacing.x);
-                    }
-                });
-                ui.add_space(22.0);
-            }
-            if items.is_empty() {
-                ui.add_space(60.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("Nothing here yet").size(18.0).strong().color(fg));
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Start a notebook, or make a folder to keep notebooks together.").color(dim));
-                    ui.add_space(12.0);
-                    if primary_button(ui, "+  New notebook").clicked() {
-                        action = Some(LibAction::NewNotebook);
-                    }
-                    ui.add_space(6.0);
-                    if ui.button("Import notes from another app").clicked() {
-                        action = Some(LibAction::Import);
-                    }
-                });
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(34.0);
-                let how = if cfg!(target_os = "android") { "Touch and hold" } else { "Right-click" };
-                ui.label(egui::RichText::new(format!("{how} a notebook or folder to rename, move, duplicate or delete it.")).size(12.5).color(dim));
-            });
-        });
-
-        let nowms = now_ms();
-        match action {
-            None => {}
-            Some(LibAction::OpenFolder(id)) => self.folder_view = id,
-            Some(LibAction::OpenNotebook(i)) => {
-                self.lib.current = i;
-                self.screen = Screen::Editor;
-                self.scroll_y = 0.0;
-                self.scroll_x = 0.0;
-                self.zoom = 1.0;
-                self.selection = None;
-                self.undo.clear();
-                self.redo.clear();
-                self.touch_local(now);
-            }
-            Some(LibAction::NewNotebook) => {
-                self.open_template_picker(PickerMode::NewNotebook { folder: here.clone() });
-            }
-            Some(LibAction::Import) => self.open_import_dialog(),
-            Some(LibAction::NewFolder) => {
-                let f = Folder { id: new_id(), name: "New folder".into(), parent: here.clone(), modified: nowms };
-                self.renaming_folder = Some((f.id.clone(), f.name.clone()));
-                self.lib.folders.push(f);
-                self.touch_local(now);
-                self.sync_dirty = true;
-            }
-            Some(LibAction::Duplicate(i)) => {
-                let mut copy = self.lib.notebooks[i].clone();
-                copy.name = format!("{} copy", copy.name);
-                copy.id = new_id();
-                copy.modified = nowms;
-                self.lib.notebooks.insert(i + 1, copy);
-                if self.lib.current > i {
-                    self.lib.current += 1;
-                }
-                self.touch_local(now);
-                self.sync_dirty = true;
-            }
-            Some(LibAction::MoveNotebook(i, to)) => {
-                let nb = &mut self.lib.notebooks[i];
-                nb.folder = to.clone();
-                nb.modified = nowms;
-                let where_ = to.map(|t| self.lib.folder_path(&t)).unwrap_or_else(|| "Notebooks".into());
-                self.show_toast(format!("Moved to {where_}"), now);
-                self.touch_local(now);
-                self.sync_dirty = true;
-            }
-            Some(LibAction::MoveFolder(id, to)) => {
-                if to.as_deref().is_none_or(|t| !self.lib.is_inside(t, &id)) {
-                    if let Some(f) = self.lib.folders.iter_mut().find(|f| f.id == id) {
-                        f.parent = to.clone();
-                        f.modified = nowms;
-                    }
-                    let where_ = to.map(|t| self.lib.folder_path(&t)).unwrap_or_else(|| "Notebooks".into());
-                    self.show_toast(format!("Moved to {where_}"), now);
-                    self.touch_local(now);
-                    self.sync_dirty = true;
-                }
-            }
-        }
-    }
-
-    /// Every place a notebook or folder can be moved to, indented like a tree.
-    fn folder_targets(&self) -> Vec<(Option<String>, String)> {
-        let mut out = vec![(None, "Notebooks (top level)".to_owned())];
-        fn walk(lib: &Library, parent: Option<&str>, depth: usize, out: &mut Vec<(Option<String>, String)>) {
-            let mut kids: Vec<&Folder> = lib.folders.iter().filter(|f| f.parent.as_deref() == parent).collect();
-            kids.sort_by_key(|f| f.name.to_lowercase());
-            for f in kids {
-                if depth > 32 {
-                    return;
-                }
-                out.push((Some(f.id.clone()), format!("{}{}", "    ".repeat(depth + 1), f.name)));
-                walk(lib, Some(&f.id), depth + 1, out);
-            }
-        }
-        walk(&self.lib, None, 0, &mut out);
-        out
-    }
-
     // ------------------------------------------------------------------ Google Drive sync
 
     fn sync_label(&self) -> (String, Color32) {
-        let Some(sync) = &self.sync else { return (String::new(), ACCENT) };
+        let Some(sync) = &self.sync else { return (String::new(), accent()) };
         let (busy, err) = sync.shared.lock().map(|s| (s.busy, s.error.is_some())).unwrap_or((false, false));
         if !sync.connected() {
             if busy {
-                return ("Connecting to Google Drive…".into(), ACCENT);
+                return ("Connecting…".into(), accent());
             }
-            return ("Sync with Google Drive".into(), ACCENT);
+            return ("Sync…".into(), accent());
         }
         if busy {
-            ("Syncing…".into(), ACCENT)
+            ("Syncing…".into(), accent())
         } else if err {
-            ("Sync problem".into(), Color32::from_rgb(0xFF, 0x40, 0x50))
+            ("Sync problem".into(), Theme::of(self.lib.dark_mode).red)
         } else {
-            ("Synced with Google Drive".into(), Color32::from_rgb(0x2B, 0xD9, 0x65))
+            ("Synced".into(), Theme::of(self.lib.dark_mode).ok)
         }
     }
 
@@ -4270,21 +3608,42 @@ impl PenNotesApp {
         self.last_sync_try = now;
     }
 
+    /// What the other devices did, put into the notebooks here.
+    fn take_synced(&mut self, doc: &crate::sync::SyncDoc, now: f64) {
+        // Text or a chart being edited is a change made now, though it's not finished yet.
+        let editing = self.text_editor.as_ref().map(|e| (e.page, &e.before)).or(self.chart_editor.as_ref().map(|e| (e.page, &e.before)));
+        if editing.is_some_and(|(page, before)| self.nb().pages.get(page).is_some_and(|p| p != before)) {
+            self.nb_mut().modified = now_ms();
+        }
+        let open = (self.nb().id.clone(), self.nb().modified);
+        let before: HashMap<String, i64> = self.lib.notebooks.iter().map(|n| (n.id.clone(), n.modified)).collect();
+        let changed = crate::sync::merge_into(&mut self.lib, doc);
+        self.undo.forget_changed(&before, &self.lib.notebooks);
+        if changed {
+            self.selection = None;
+            self.active = None;
+        }
+        if !self.lib.notebooks.iter().any(|n| n.id == open.0 && n.modified == open.1) {
+            // It's gone, or its pages are others now: nothing goes on by the old page numbers.
+            self.text_editor = None;
+            self.chart_editor = None;
+            self.color_before = None;
+            self.selection = None;
+            self.active = None;
+            self.drop_page_windows();
+        }
+        self.notebooks_changed(now);
+        self.dirty = true;
+        self.last_change = now - 2.0;
+    }
+
     fn sync_tick(&mut self, ctx: &egui::Context, now: f64) {
         let Some(sync) = &mut self.sync else { return };
         let taken = sync.take();
         let connected = sync.connected();
         let busy = sync.busy();
         if let Some(doc) = taken.result {
-            let changed = crate::sync::merge_into(&mut self.lib, &doc);
-            if changed {
-                self.undo.clear();
-                self.redo.clear();
-                self.selection = None;
-                self.active = None;
-            }
-            self.dirty = true;
-            self.last_change = now - 2.0;
+            self.take_synced(&doc, now);
         }
         if taken.just_connected {
             self.last_sync_try = -1000.0;
@@ -4292,7 +3651,7 @@ impl PenNotesApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         if taken.lost_access {
-            self.show_toast_for("Google Drive sync stopped: connect again from the home screen", now, 5.0);
+            self.show_toast_for("Google Drive sync stopped: connect again from the shelf", now, 5.0);
         }
         // Coming back to the app: fetch what the other devices did. Leaving it: send what was
         // done here.
@@ -4303,6 +3662,7 @@ impl PenNotesApp {
         if leaving {
             // Android may close the app while it's in the background: save now.
             self.save_if_needed(now, true);
+            self.save_desk_if_needed(now, true);
         }
         if connected && !busy {
             let settled = self.sync_dirty && now - self.last_change > 4.0 && now - self.last_sync_try > 15.0;
@@ -4385,8 +3745,8 @@ impl PenNotesApp {
                 crate::pdf::open_link(url);
             }
         };
-        let modal = egui::Modal::new(egui::Id::new("sync")).show(ctx, |ui| {
-            ui.set_width(460.0);
+        let modal = modal(ctx, "sync").show(ctx, |ui| {
+            ui.set_width(fit(ui.ctx(), 460.0));
             ui.heading("Sync with Google Drive");
             ui.add_space(4.0);
             if connected {
@@ -4415,7 +3775,7 @@ impl PenNotesApp {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(url).color(ACCENT));
+                    ui.label(egui::RichText::new(url).color(accent()));
                     if ui.button("Open the page again").clicked() {
                         ui.ctx().copy_text(c.clone());
                         crate::pdf::open_link(url);
@@ -4459,7 +3819,7 @@ impl PenNotesApp {
                 match &key_file {
                     Some((path, _, _)) => {
                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        ui.label(egui::RichText::new(format!("\u{2714} Found the key file: {name}")).color(Color32::from_rgb(0x2B, 0xA8, 0x55)));
+                        ui.label(egui::RichText::new(format!("\u{2714} Found the key file: {name}")).color(Theme::of(ui.visuals().dark_mode).ok));
                     }
                     None => {
                         ui.small(if cfg!(target_os = "android") {
@@ -4484,7 +3844,7 @@ impl PenNotesApp {
             }
             if let Some(e) = &error {
                 ui.add_space(4.0);
-                ui.colored_label(Color32::from_rgb(0xFF, 0x40, 0x50), e);
+                ui.colored_label(Theme::of(ui.visuals().dark_mode).red, e);
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -4506,7 +3866,7 @@ impl PenNotesApp {
                     let typed = !key_edit.0.trim().is_empty() && !key_edit.1.trim().is_empty();
                     let can = sync.has_key() || typed || key_file.is_some();
                     let label = if !sync.has_key() && key_file.is_some() { "Use this key and connect" } else { "Connect Google Drive" };
-                    if ui.add_enabled(can, egui::Button::new(egui::RichText::new(label).color(ACCENT))).clicked() {
+                    if ui.add_enabled(can, egui::Button::new(egui::RichText::new(label).color(accent()))).clicked() {
                         if !sync.has_key() {
                             match &key_file {
                                 Some((_, id, secret)) if !typed => sync.set_key(id, secret),
@@ -4553,16 +3913,11 @@ impl PenNotesApp {
         true
     }
 
-    fn export_pdf(&mut self, pages: Vec<usize>, opts: crate::pdf::PdfOptions, now: f64) {
+    fn export_pdf(&mut self, nb: &Notebook, pages: &[usize], opts: crate::pdf::PdfOptions, base: &str) -> std::io::Result<(PathBuf, bool)> {
         let dirs = crate::pdf::export_dirs();
-        if dirs.is_empty() {
-            self.show_toast("No folder to save the PDF in.", now);
-            return;
-        }
-        let nb = self.nb().clone();
         let store = self.store.clone();
         let mem = &self.pictures_mem;
-        let bytes = crate::pdf::notebook_pdf(&nb, &pages, opts, |id| {
+        let bytes = crate::pdf::notebook_pdf(nb, pages, opts, |id| {
             let img = match mem.get(id) {
                 Some(i) => i.clone(),
                 None => decode_png(&std::fs::read(store.as_ref()?.picture_path(id)).ok()?)?,
@@ -4570,59 +3925,119 @@ impl PenNotesApp {
             let rgba = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
             Some(crate::pdf::Pixels { w: img.size[0], h: img.size[1], rgba })
         });
-        let base = if self.export_name.trim().is_empty() { nb.name.clone() } else { self.export_name.trim().to_owned() };
-        let name = if pages.len() == 1 { format!("{} - page {}", base, pages[0] + 1) } else { base };
+        let base = if base.trim().is_empty() { nb.name.as_str() } else { base.trim() };
+        let name = if pages.len() == 1 && nb.pages.len() > 1 { format!("{} - page {}", base, pages[0] + 1) } else { base.to_owned() };
         // The first folder that takes the file (on Android, Download needs a permission).
-        let mut saved: Result<(PathBuf, PathBuf), std::io::Error> = Err(std::io::Error::other("no folder"));
+        let mut failed = std::io::Error::other("no folder to save it in");
         for (k, dir) in dirs.iter().enumerate() {
             let path = crate::pdf::free_path(dir, &name);
             match std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, &bytes)) {
-                Ok(()) => {
-                    saved = Ok((dir.clone(), path));
-                    break;
-                }
-                Err(e) if k == 0 => saved = Err(e),
+                Ok(()) => return Ok((path, k > 0)),
+                Err(e) if k == 0 => failed = e,
                 Err(_) => {}
             }
         }
-        match saved {
-            Ok((dir, path)) => {
-                let n = pages.len();
-                let folder = crate::pdf::folder_name(&dir);
-                let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                let fallback = dir != dirs[0];
-                let hint = if fallback { " (allow file access in the Save as PDF window to save in Download)" } else { "" };
-                self.show_toast_for(format!("Exported {n} page{} to {folder}: {file}{hint}", if n == 1 { "" } else { "s" }), now, if fallback { 6.0 } else { 3.0 });
-                #[cfg(not(target_os = "android"))]
-                if self.open_after_export {
-                    crate::pdf::open_on_computer(&path, false);
-                }
-                self.last_pdf = Some(path);
+        Err(failed)
+    }
+
+    /// Saves what the window "Save as PDF" asked for, and says where it is.
+    fn export_all(&mut self, notebooks: &[String], pages: Option<Vec<usize>>, opts: crate::pdf::PdfOptions, now: f64) {
+        let base = if notebooks.len() == 1 { self.export_name.clone() } else { String::new() };
+        let (mut saved, mut n_pages, mut failed) = (Vec::new(), 0, Vec::new());
+        for id in notebooks {
+            let Some(nb) = self.lib.notebooks.iter().find(|n| n.id == *id).cloned() else { continue };
+            let pages = pages.clone().unwrap_or_else(|| (0..nb.pages.len()).collect());
+            n_pages += pages.len();
+            match self.export_pdf(&nb, &pages, opts, &base) {
+                Ok(done) => saved.push(done),
+                Err(e) => failed.push(format!("\u{201c}{}\u{201d} as PDF: {e}", nb.name)),
             }
-            Err(e) => self.show_toast(format!("Couldn't save the PDF: {e}"), now),
+        }
+        let Some((path, fallback)) = saved.last().cloned() else {
+            if let Some(why) = failed.first() {
+                self.show_toast_for(format!("Couldn't save {why}"), now, 5.0);
+            }
+            return;
+        };
+        let folder = path.parent().map(crate::pdf::folder_name).unwrap_or_default();
+        let hint = if fallback { " (allow file access in the Save as PDF window to save in Download)" } else { "" };
+        let what = if notebooks.len() > 1 {
+            let n = saved.len();
+            let lost = if failed.is_empty() { String::new() } else { format!(". {} couldn't be saved: {}", failed.len(), failed[0]) };
+            format!("{n} notebook{} saved as PDF in {folder}{lost}", if n == 1 { "" } else { "s" })
+        } else {
+            let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            format!("Exported {n_pages} page{} to {folder}: {file}", if n_pages == 1 { "" } else { "s" })
+        };
+        self.show_toast_for(format!("{what}{hint}"), now, if fallback { 6.0 } else { 3.0 });
+        #[cfg(not(target_os = "android"))]
+        if self.open_after_export && saved.len() == 1 {
+            crate::pdf::open_on_computer(&path, false);
+        }
+        self.last_pdf = Some(path);
+    }
+
+    /// Opens the window "Save as PDF" for these notebooks, or for one page of the one in use.
+    fn save_as_pdf(&mut self, notebooks: Vec<String>, page: Option<usize>) {
+        let now = self.last_frame_t;
+        self.finish_text(now, false);
+        let name = notebooks.first().and_then(|id| self.lib.notebooks.iter().find(|n| n.id == *id)).map(|n| n.name.clone());
+        let Some(name) = name else { return };
+        self.export_name = name;
+        let here = matches!(self.screen, Screen::Editor) && notebooks == [self.nb().id.clone()];
+        let current = if here { self.current_page(self.last_view) } else { 0 };
+        let opts = crate::pdf::PdfOptions { background_color: true, background_pattern: true, margin: self.desk.margin };
+        self.exporting = Some(Exporting { opts, notebooks, page, current });
+    }
+
+    /// Only its button or Escape close it: a tap beside it doesn't, so it isn't missed.
+    fn notice_window(&mut self, ctx: &egui::Context) {
+        let Some(text) = &self.notice else { return };
+        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        modal(ctx, "notice").show(ctx, |ui| {
+            ui.set_width(fit(ui.ctx(), 420.0));
+            ui.heading("Your notebooks couldn't be opened");
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(text).wrap().selectable(true));
+            ui.add_space(12.0);
+            close |= primary_button(ui, "OK").clicked();
+        });
+        if close {
+            self.notice = None;
         }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if let Some((mut opts, cur)) = self.exporting.take() {
-            let total = self.nb().pages.len();
-            let cur = cur.min(total.saturating_sub(1));
+        if let Some(mut ex) = self.exporting.take() {
+            let several = ex.notebooks.len() > 1;
+            let pages: Vec<bool> = self.lib.notebooks.iter().find(|n| n.id == ex.notebooks[0]).map(|n| n.pages.iter().map(|p| p.flagged).collect()).unwrap_or_default();
+            let total = pages.len();
+            let cur = ex.page.unwrap_or(ex.current).min(total.saturating_sub(1));
             let mut keep = true;
-            let mut go: Option<Vec<usize>> = None;
-            let modal = egui::Modal::new(egui::Id::new("export")).show(ctx, |ui| {
-                ui.set_width(340.0);
-                ui.heading("Save as PDF");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("File name");
-                    text_field(ui, &mut self.export_name, 240.0, false);
+            // The pages to save (`Some(None)`: all of them).
+            let mut go: Option<Option<Vec<usize>>> = None;
+            let modal = modal(ctx, "export").show(ctx, |ui| {
+                ui.set_width(fit(ui.ctx(), 340.0));
+                ui.heading(match ex.page {
+                    Some(p) => format!("Save page {} as PDF", p + 1),
+                    None if several => format!("Save {} notebooks as PDF", ex.notebooks.len()),
+                    None => "Save as PDF".into(),
                 });
+                ui.add_space(6.0);
+                if several {
+                    ui.small("One file for each notebook.");
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("File name");
+                        text_field(ui, &mut self.export_name, 240.0, false);
+                    });
+                }
                 ui.add_space(4.0);
-                ui.checkbox(&mut opts.background_color, "Keep the page colour");
-                ui.checkbox(&mut opts.background_pattern, "Keep lines, grids and layouts");
+                tick(ui, &mut ex.opts.background_color, "Keep the page colour");
+                tick(ui, &mut ex.opts.background_pattern, "Keep lines, grids and layouts");
                 #[cfg(not(target_os = "android"))]
-                ui.checkbox(&mut self.open_after_export, "Open the PDF when it's saved");
+                tick(ui, &mut self.open_after_export, "Open the PDF when it's saved");
                 #[cfg(target_os = "android")]
                 {
                     ui.add_space(4.0);
@@ -4636,11 +4051,11 @@ impl PenNotesApp {
                     }
                 }
                 ui.add_space(8.0);
-                let flagged: Vec<usize> = (0..total).filter(|&i| self.nb().pages[i].flagged).collect();
-                if !flagged.is_empty() && flagged.len() < total {
+                let flagged: Vec<usize> = (0..total).filter(|&i| pages[i]).collect();
+                if ex.page.is_none() && !several && !flagged.is_empty() && flagged.len() < total {
                     let text = if flagged.len() == 1 { format!("Only the flagged page ({})", flagged[0] + 1) } else { format!("Only the {} flagged pages", flagged.len()) };
                     if ui.button(text).clicked() {
-                        go = Some(flagged);
+                        go = Some(Some(flagged));
                     }
                     ui.add_space(4.0);
                 }
@@ -4648,11 +4063,18 @@ impl PenNotesApp {
                     if ui.button("Cancel").clicked() {
                         keep = false;
                     }
-                    if ui.button(format!("Only page {}", cur + 1)).clicked() {
-                        go = Some(vec![cur]);
+                    if ex.page.is_some() {
+                        if primary_button(ui, "Save").clicked() {
+                            go = Some(Some(vec![cur]));
+                        }
+                        return;
                     }
-                    if ui.button(egui::RichText::new(if total == 1 { "Save the page".to_owned() } else { format!("All {total} pages") }).color(ACCENT)).clicked() {
-                        go = Some((0..total).collect());
+                    if !several && total > 1 && ui.button(format!("Only page {}", cur + 1)).clicked() {
+                        go = Some(Some(vec![cur]));
+                    }
+                    let all = if several { "Save".to_owned() } else if total == 1 { "Save the page".to_owned() } else { format!("All {total} pages") };
+                    if primary_button(ui, &all).clicked() {
+                        go = Some(None);
                     }
                 });
             });
@@ -4660,17 +4082,17 @@ impl PenNotesApp {
                 keep = false;
             }
             if let Some(pages) = go {
-                self.export_pdf(pages, opts, now);
+                self.export_all(&ex.notebooks, pages, ex.opts, now);
                 keep = false;
             }
             if keep {
-                self.exporting = Some((opts, cur));
+                self.exporting = Some(ex);
             }
         }
-        if let Some((idx, mut name)) = self.renaming.take() {
+        if let Some((id, mut name)) = self.renaming.take() {
             let mut keep = true;
-            let modal = egui::Modal::new(egui::Id::new("rename")).show(ctx, |ui| {
-                ui.set_width(300.0);
+            let modal = modal(ctx, "rename").show(ctx, |ui| {
+                ui.set_width(fit(ui.ctx(), 300.0));
                 ui.heading("Notebook name");
                 let r = ui.text_edit_singleline(&mut name);
                 crate::keyboard::note(ui.ctx(), &r, &name, crate::keyboard::Kind::Line);
@@ -4683,9 +4105,9 @@ impl PenNotesApp {
                     }
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
                     if ui.button("Save").clicked() || enter {
-                        if idx < self.lib.notebooks.len() && !name.trim().is_empty() {
-                            self.lib.notebooks[idx].name = name.trim().to_owned();
-                            self.lib.notebooks[idx].modified = now_ms();
+                        if let Some(nb) = self.lib.notebooks.iter_mut().find(|n| n.id == id && !name.trim().is_empty()) {
+                            nb.name = name.trim().to_owned();
+                            nb.modified = now_ms();
                             self.sync_dirty = true;
                             self.dirty = true;
                             self.last_change = now;
@@ -4698,13 +4120,13 @@ impl PenNotesApp {
                 keep = false;
             }
             if keep {
-                self.renaming = Some((idx, name));
+                self.renaming = Some((id, name));
             }
         }
         if let Some((id, mut name)) = self.renaming_folder.take() {
             let mut keep = true;
-            let modal = egui::Modal::new(egui::Id::new("rename-folder")).show(ctx, |ui| {
-                ui.set_width(300.0);
+            let modal = modal(ctx, "rename-folder").show(ctx, |ui| {
+                ui.set_width(fit(ui.ctx(), 300.0));
                 ui.heading("Rename folder");
                 let r = ui.text_edit_singleline(&mut name);
                 crate::keyboard::note(ui.ctx(), &r, &name, crate::keyboard::Kind::Line);
@@ -4747,14 +4169,18 @@ impl PenNotesApp {
                 ),
                 Confirm::DeletePage(i) => (format!("Delete page {}?", i + 1), "It will be permanently deleted."),
                 Confirm::ClearPage(i) => (format!("Clear page {}?", i + 1), "All ink and pictures on this page will be removed. You can undo this."),
-                Confirm::DeleteNotebook(i) => (
-                    format!("Delete \u{201c}{}\u{201d}?", self.lib.notebooks.get(*i).map(|n| n.name.as_str()).unwrap_or("")),
-                    "It will be permanently deleted.",
-                ),
+                Confirm::DeleteNotebooks(ids) => match ids.as_slice() {
+                    [id] => (
+                        format!("Delete \u{201c}{}\u{201d}?", self.lib.notebooks.iter().find(|n| n.id == *id).map(|n| n.name.as_str()).unwrap_or("")),
+                        "It will be permanently deleted.",
+                    ),
+                    _ => (format!("Delete {} notebooks?", ids.len()), "They will be permanently deleted."),
+                },
             };
+            let yes = if matches!(c, Confirm::ClearPage(_)) { "Clear" } else { "Delete" };
             let mut answer: Option<bool> = None;
-            let modal = egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {
-                ui.set_width(300.0);
+            let modal = modal(ctx, "confirm").show(ctx, |ui| {
+                ui.set_width(fit(ui.ctx(), 300.0));
                 ui.heading(title);
                 ui.label(text);
                 ui.add_space(8.0);
@@ -4762,7 +4188,7 @@ impl PenNotesApp {
                     if ui.button("Cancel").clicked() {
                         answer = Some(false);
                     }
-                    if ui.button(egui::RichText::new("OK").color(Color32::from_rgb(0xFF, 0x40, 0x50))).clicked() {
+                    if ui.button(egui::RichText::new(yes).color(Theme::of(ui.visuals().dark_mode).red)).clicked() {
                         answer = Some(true);
                     }
                 });
@@ -4791,8 +4217,8 @@ impl PenNotesApp {
                         }
                         self.lib.folders.retain(|f| f.id != id);
                         self.lib.forget(&id);
-                        if self.folder_view.as_deref() == Some(id.as_str()) {
-                            self.folder_view = parent;
+                        if self.shelf.folder().as_deref() == Some(id.as_str()) {
+                            self.shelf.at = parent.map_or(shelf::Where::All, shelf::Where::Folder);
                         }
                         self.touch_local(now);
                         self.sync_dirty = true;
@@ -4805,8 +4231,8 @@ impl PenNotesApp {
                                 nb.pages.push(Page::default());
                             }
                         }
-                        self.undo.clear();
-                        self.redo.clear();
+                        let id = self.nb().id.clone();
+                        self.undo.forget(&id);
                         self.selection = None;
                         self.touch(now);
                     }
@@ -4821,50 +4247,19 @@ impl PenNotesApp {
                             self.touch(now);
                         }
                     }
-                    Confirm::DeleteNotebook(i) => {
-                        if i < self.lib.notebooks.len() {
-                            let gone = self.lib.notebooks.remove(i);
-                            self.lib.forget(&gone.id);
-                            self.sync_dirty = true;
-                            if self.lib.notebooks.is_empty() {
-                                self.lib.notebooks.push(Notebook::new("My first notebook"));
-                            }
-                            self.lib.current = self.lib.current.min(self.lib.notebooks.len() - 1);
-                            self.undo.clear();
-                            self.redo.clear();
-                            self.touch(now);
+                    Confirm::DeleteNotebooks(ids) => {
+                        shelf::delete_books(&mut self.lib, &ids);
+                        for id in &ids {
+                            self.undo.forget(id);
                         }
+                        self.shelf.leave();
+                        self.sync_dirty = true;
+                        self.notebooks_changed(now);
+                        self.touch_local(now);
                     }
                 },
             }
         }
-    }
-
-    /// A small "3 / 12" pill in the bottom-right corner of the pages (and the zoom when not 100 %).
-    fn paint_page_badge(&self, ui: &Ui, view: Rect) {
-        let n = self.nb().pages.len();
-        let cur = self.current_page(view) + 1;
-        let mut text = if self.filtering() {
-            // Where this flagged page is among the flagged ones.
-            let k = self.slot_of(cur - 1).unwrap_or(0) + 1;
-            let total = self.slot_count();
-            if self.cols() == 2 && k < total { format!("Flagged {}–{} / {total}", k, k + 1) } else { format!("Flagged {k} / {total}") }
-        } else if self.cols() == 2 && cur < n {
-            format!("{}–{} / {}", cur, cur + 1, n)
-        } else {
-            format!("{cur} / {n}")
-        };
-        if (self.zoom - 1.0).abs() > 0.01 {
-            text = format!("{:.0} %   {text}", self.zoom * 100.0);
-        }
-        let dark = self.lib.dark_mode;
-        let t = Theme::of(dark);
-        let galley = ui.painter().layout_no_wrap(text, FontId::proportional(12.5), t.dim);
-        let size = galley.size() + vec2(22.0, 10.0);
-        let r = Rect::from_min_size(view.right_bottom() - size - vec2(16.0, 16.0), size);
-        ui.painter().rect_filled(r, 12.0, t.raised.gamma_multiply(0.92));
-        ui.painter().rect_stroke(r, 12.0, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
-        ui.painter().galley(r.min + vec2(11.0, 5.0), galley, t.dim);
     }
 
     fn paint_toast(&mut self, ui: &mut Ui, view: Rect, now: f64) {
@@ -4877,10 +4272,11 @@ impl PenNotesApp {
         // It shows, stays still and goes when its time is up: no sliding or fading (and no
         // frames drawn meanwhile but the one that takes it away).
         let wrap = (view.width() - 100.0).max(160.0);
-        let galley = ui.painter().layout(text, FontId::proportional(14.0), Color32::WHITE, wrap);
+        let galley = ui.painter().layout(text, ui_font(14.0), Color32::WHITE, wrap);
         let r = Rect::from_center_size(pos2(view.center().x, view.bottom() - 35.0 - galley.size().y / 2.0), galley.size() + vec2(40.0, 18.0));
-        ui.painter().rect_filled(r, 20.0, Color32::from_rgb(0x2A, 0x2A, 0x33));
-        ui.painter().circle_filled(pos2(r.left() + 16.0, r.top() + 9.0 + 8.5), 3.5, ACCENT);
+        let look = Theme::of(self.lib.dark_mode);
+        ui.painter().rect_filled(r, 0.0, look.bubble);
+        ui.painter().circle_filled(pos2(r.left() + 16.0, r.top() + 9.0 + 8.5), 3.5, look.bubble_accent);
         ui.painter().galley(r.min + vec2(28.0, 9.0), galley, Color32::WHITE);
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((3.0 - age).max(0.0) + 0.02));
     }
@@ -5031,7 +4427,7 @@ impl PenNotesApp {
         }
         if what == "text" {
             // A finished text box under some handwriting, and a second one being typed.
-            self.set_tool(Tool::Text);
+            self.pick_tool(Tool::Text);
             let now = ctx.input(|i| i.time);
             self.test_gesture(ctx, 0, &wobble(Self::test_word(72.0, 92.0, 7, 15.0), 0.3), &[], true);
             self.new_text_at(0, pos2(70.0, 128.0));
@@ -5155,7 +4551,10 @@ impl PenNotesApp {
         // Screenshot test: the welcome tour at a given card.
         if self.frames == 2 {
             if let Some(page) = std::env::var("PEN_NOTES_TEST_GUIDE").ok().and_then(|s| s.parse().ok()) {
-                self.guide = Some(guide::Guide { page, since: 0.0, dir: 1.0 });
+                self.show_guide(guide::cards_for(false, 0), 0.0);
+                if let Some(g) = &mut self.guide {
+                    g.page = page;
+                }
             }
         }
         if self.frames == 60 {
@@ -5166,11 +4565,9 @@ impl PenNotesApp {
         // Screenshot test: open an imported notebook by name.
         if self.frames == 100 {
             if let Ok(name) = std::env::var("PEN_NOTES_TEST_OPEN") {
-                if let Some(i) = self.lib.notebooks.iter().position(|n| n.name == name) {
+                if let Some(id) = self.lib.notebooks.iter().find(|n| n.name == name).map(|n| n.id.clone()) {
                     self.import_report = None;
-                    self.lib.current = i;
-                    self.screen = Screen::Editor;
-                    self.scroll_y = 0.0;
+                    self.open_notebook(&id, 0.0);
                 }
             }
         }
@@ -5214,64 +4611,65 @@ impl eframe::App for PenNotesApp {
         self.take_screenshot_when_ready(&ctx);
 
         let theme = Theme::of(dark);
-        let bar_fill = theme.bar;
-        let line = theme.line;
+        // Everything stays clear of Android's own bars.
+        ui.painter().rect_filled(ui.max_rect(), 0.0, theme.desk);
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(ctx.content_rect()));
 
+        self.tab_keys(&ctx, now);
+        egui::Panel::top("top").exact_size(tabs::BAR_H).frame(egui::Frame::new().fill(theme.bar)).show(ui, |ui| self.top_strip(ui));
         match self.screen {
             Screen::Library => {
-                self.finish_text(now, false);
+                self.leave_page(now);
                 self.watch_page_turns(None, now);
                 // The next notebook opened starts at its own place.
                 self.place = None;
                 self.handle_library_drops(&ctx);
-                let wide = ctx.content_rect().width() >= 760.0;
-                let mut open = self.lib_sidebar.unwrap_or(wide);
-                let was = open;
-                egui::Panel::left("home-folders")
-                    .exact_size(256.0)
-                    .resizable(false)
-                    .frame(egui::Frame::new().fill(bar_fill).stroke(egui::Stroke::new(1.0, line)).inner_margin(egui::Margin::symmetric(8, 0)))
-                    .show_collapsible(ui, &mut open, |ui| self.home_sidebar(ui, now, wide));
-                if open != was {
-                    self.lib_sidebar = Some(open);
-                }
-                egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(desk_color(dark))).show(ui, |ui| {
-                    self.library(ui);
-                    let view = ui.max_rect();
-                    self.paint_toast(ui, view, now);
-                });
+                self.shelf(ui, now);
             }
             Screen::Editor => {
-                // The canvas rectangle from the previous frame is good enough for the page counter.
-                let last_view: Option<Rect> = ctx.data(|d| d.get_temp(egui::Id::new("view")));
-                egui::Panel::top("top")
-                    .exact_size(56.0)
-                    .frame(egui::Frame::new().fill(bar_fill).inner_margin(egui::Margin::symmetric(10, 4)).stroke(egui::Stroke::new(1.0, line)))
-                    .show(ui, |ui| self.top_bar(ui, last_view));
-                let two_rows = self.toolbar_two_rows(&ctx);
-                egui::Panel::top("tools")
-                    .exact_size(if two_rows { 112.0 } else { 60.0 })
-                    .frame(egui::Frame::new().fill(theme.desk).inner_margin(egui::Margin::symmetric(10, 6)))
-                    .show(ui, |ui| self.tool_bar(ui, two_rows));
-                if self.show_sidebar {
-                    if let Some(v) = last_view {
-                        egui::Panel::left("pages")
-                            .exact_size(168.0)
-                            .resizable(false)
-                            .frame(egui::Frame::new().fill(bar_fill).stroke(egui::Stroke::new(1.0, line)))
-                            .show(ui, |ui| self.sidebar(ui, v));
-                    }
+                // The case and the page strip read their presses first: where they are is known
+                // from the last frame.
+                let typing = self.typing_elsewhere() || ctx.egui_wants_keyboard_input();
+                let events = self.edge_events(&ctx);
+                self.case_input(&ctx, !typing, &events);
+                self.strip_input(&ctx, now, &events);
+                let (case, strip) = if self.desk.left_handed { (egui::Panel::right("case"), egui::Panel::left("strip")) } else { (egui::Panel::left("case"), egui::Panel::right("strip")) };
+                case.exact_size(case::case_w(&ctx))
+                    .resizable(false)
+                    .frame(egui::Frame::new().fill(theme.desk))
+                    .show(ui, |ui| self.case_panel(ui));
+                if case::narrow(&ctx) {
+                    self.strip.hide();
+                } else {
+                    strip
+                        .exact_size(strip::STRIP_W)
+                        .resizable(false)
+                        .frame(egui::Frame::new().fill(theme.desk))
+                        .show(ui, |ui| self.strip_panel(ui));
                 }
                 egui::CentralPanel::no_frame().show(ui, |ui| {
                     let view = ui.max_rect();
-                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("view"), view));
+                    if self.strip.all_pages {
+                        self.last_frame_t = now;
+                        self.pick_waiting();
+                        self.all_pages(ui, now);
+                        self.keep_slot();
+                        self.case_card(&ctx);
+                        self.paint_toast(ui, view, now);
+                        return;
+                    }
                     self.handle_drops(&ctx, view);
                     self.canvas_input(ui, view);
                     self.watch_page_turns(Some(view), now);
                     self.paint_pages(ui, view);
-                    self.paint_page_badge(ui, view);
+                    self.keep_slot();
+                    self.case_card(&ctx);
+                    self.remember_place(view);
                     self.text_overlay(ui, view, now);
                     self.edit_menus(&ctx, view, now);
+                    if case::narrow(&ctx) {
+                        self.page_button(&ctx, view, now);
+                    }
                     // While the pen is down, frames keep coming (on an e-ink screen only when the
                     // pen moves: each frame there is a slow redraw of the screen).
                     if self.glide.is_some() || self.fling.abs() > 1.0 || (self.active.is_some() && !self.lib.eink) {
@@ -5282,7 +4680,13 @@ impl eframe::App for PenNotesApp {
             }
         }
         self.dialogs(&ctx);
-        self.guide_window(&ctx, now);
+        self.arrange_window(&ctx);
+        self.paper_window(&ctx, now);
+        if self.notice.is_some() {
+            self.notice_window(&ctx);
+        } else {
+            self.guide_window(&ctx, now);
+        }
         self.symbols_palette(&ctx);
         self.chart_editor_window(&ctx);
         self.symbol_pad_window(&ctx);
@@ -5304,7 +4708,8 @@ impl eframe::App for PenNotesApp {
         // Android the app may be closed while in the background without another frame.
         let away = ctx.input(|i| i.viewport().focused == Some(false));
         self.save_if_needed(now, away);
-        if self.dirty {
+        self.save_desk_if_needed(now, away);
+        if self.dirty || self.desk_changed.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(1100));
         }
         self.keyboard.after(&ctx);
@@ -5328,6 +4733,7 @@ impl eframe::App for PenNotesApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_if_needed(f64::MAX, true);
+        self.save_desk_if_needed(f64::MAX, true);
     }
 
     /// Before each frame sees the screen's touches: which touch drives the pointer (so a hand on
@@ -5343,14 +4749,23 @@ impl eframe::App for PenNotesApp {
                     raw_input.events.push(egui::Event::Paste(t.replace("\r\n", "\n")));
                 }
             }
+            // Android's own bars (the taskbar of a tablet) cover the edges of the window.
+            if let Some(screen) = raw_input.screen_rect {
+                let now = raw_input.time.unwrap_or(0.0);
+                if self.bars.is_none_or(|(size, at, _)| size != screen.size() || !(0.0..0.5).contains(&(now - at))) {
+                    self.bars = Some((screen.size(), now, crate::android_bars::insets().unwrap_or_default()));
+                }
+                raw_input.safe_area_insets = self.bars.map(|(_, _, px)| safe_area(px, screen.size(), ctx.pixels_per_point()));
+            }
             // A pen held above the screen moves the pointer, except on e-ink (every move would
             // redraw the screen).
             winit::platform::android::set_pen_hover(!crate::ink::eink());
             let editor = matches!(self.screen, Screen::Editor);
             let mut tp = std::mem::take(&mut self.touch_pointer);
             let modifiers = ctx.input(|i| i.modifiers);
-            let on_page = |p: Pos2| editor && !self.blocked_at(ctx, self.last_view, p);
-            tp.route(&mut raw_input.events, modifiers, winit::platform::android::touch_is_pen, self.lib.pen_only, on_page);
+            let on_page = |p: Pos2| editor && !self.strip.all_pages && !self.blocked_at(ctx, self.last_view, p);
+            let on_case = |p: Pos2| editor && (self.on_case(ctx, p) || self.on_strip(ctx, p));
+            tp.route(&mut raw_input.events, modifiers, winit::platform::android::touch_is_pen, self.lib.pen_only, on_page, on_case);
             self.touch_pointer = tp;
         }
     }
@@ -5358,68 +4773,12 @@ impl eframe::App for PenNotesApp {
 
 // ---------------------------------------------------------------------- helpers
 
-/// Below this window width the toolbar takes two rows (the pen's tools, colours and options
-/// need about this much in one row).
-const TOOLBAR_ONE_ROW_WIDTH: f32 = 1150.0;
-
-/// Every tool, in the toolbar's order.
-const ALL_TOOLS: [Tool; 8] = [Tool::Hand, Tool::Pen, Tool::Highlighter, Tool::Eraser, Tool::Lasso, Tool::Text, Tool::Ruler, Tool::Laser];
-
-/// About how wide a tool's options are in the toolbar.
-fn options_width_of(tool: Tool) -> f32 {
-    match tool {
-        Tool::Pen => 3.0 * 40.0 + 6.0 * 28.0 + 20.0,
-        Tool::Highlighter | Tool::Ruler => 6.0 * 28.0,
-        Tool::Eraser => 2.0 * 70.0 + 6.0 * 28.0 + 20.0,
-        Tool::Lasso => 2.0 * 90.0,
-        Tool::Laser => 2.0 * 60.0,
-        Tool::Text => text_cards::TEXT_SIZES.len() as f32 * 40.0,
-        Tool::Hand => 0.0,
-    }
-}
-
-/// A floating pill in its row, placed as if it were `widest` wide and centred: whatever it holds,
-/// its left end stays in the same place.
-/// The buttons at the top of the library, laid out right to left. Returns how wide they are.
-fn library_buttons(ui: &mut Ui, action: &mut Option<LibAction>) -> f32 {
-    let end = 32.0;
-    ui.add_space(end);
-    let new_notebook = primary_button(ui, "+  New notebook");
-    let new_folder = ui.button("+  New folder");
-    let import = ui.button("Import").on_hover_text("Bring notes over from other apps: PDFs (GoodNotes, Notability, OneNote\u{2026}), Evernote, Google Keep, Word, Markdown, Xournal++\u{2026}");
-    if new_notebook.clicked() {
-        *action = Some(LibAction::NewNotebook);
-    }
-    if new_folder.clicked() {
-        *action = Some(LibAction::NewFolder);
-    }
-    if import.clicked() {
-        *action = Some(LibAction::Import);
-    }
-    new_notebook.rect.union(new_folder.rect).union(import.rect).width() + end + 8.0
-}
-
-/// A row of the toolbar, centred in a band `height` high.
-fn pill_row(ui: &mut Ui, widest: f32, height: f32, dark: bool, add: impl FnOnce(&mut Ui)) {
-    let t = Theme::of(dark);
-    let pad = ((ui.available_width() - widest) / 2.0).max(0.0);
-    let band = vec2(ui.available_width(), height);
-    ui.allocate_ui_with_layout(band, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.set_min_height(height);
-        ui.add_space(pad);
-        egui::Frame::new()
-            .fill(t.raised)
-            .stroke(egui::Stroke::new(1.0, t.line))
-            .corner_radius(16)
-            .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(if dark { 70 } else { 16 }) }))
-            .inner_margin(egui::Margin::symmetric(8, 3))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    add(ui);
-                });
-            });
-    });
+/// How much of the window's edges Android's bars cover (points; `px`: left, top, right, bottom in
+/// pixels). Never so much that no room is left.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn safe_area(px: [i32; 4], window: Vec2, ppp: f32) -> egui::SafeAreaInsets {
+    let side = |px: i32, len: f32| (px as f32 / ppp).clamp(0.0, len * 0.2);
+    egui::SafeAreaInsets(egui::epaint::MarginF32 { left: side(px[0], window.x), top: side(px[1], window.y), right: side(px[2], window.x), bottom: side(px[3], window.y) })
 }
 
 /// The colour of the bookmark ribbon of a flagged page.
@@ -5443,11 +4802,6 @@ fn draw_ribbon(p: &Painter, r: Rect, fill: Option<Color32>, outline: egui::Strok
             p.add(Shape::closed_line(pts, outline));
         }
     }
-}
-
-fn draw_ribbon_icon(p: &Painter, r: Rect, c: Color32) {
-    let rr = Rect::from_center_size(r.center(), vec2(r.width() * 0.42, r.height() * 0.62));
-    draw_ribbon(p, rr, None, egui::Stroke::new(1.6, c));
 }
 
 /// Where the page in `slot` (its place among the pages shown) is on screen.
@@ -5520,7 +4874,7 @@ fn selection_bounds(pg: &Page, sel: &Selection) -> Option<Rect> {
 
 /// A one-line text box, with the menu to cut, copy and paste (see [`text_menu`]).
 fn text_field(ui: &mut Ui, text: &mut String, width: f32, secret: bool) {
-    let r = ui.add(egui::TextEdit::singleline(text).desired_width(width).password(secret));
+    let r = ui.add(egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER).desired_width(width).password(secret));
     crate::keyboard::note(ui.ctx(), &r, text, if secret { crate::keyboard::Kind::Secret } else { crate::keyboard::Kind::Line });
     text_menu(&r, text, secret, true);
 }
@@ -5627,6 +4981,37 @@ pub fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw()))
 }
 
+/// The library of somebody new. Its notebook counts as untouched until it's written on.
+/// The notebooks saved on this device, or a first one to write in; and what to tell the person if
+/// theirs couldn't be read.
+fn open_library(store: &Store, desk: &mut crate::desk::Desk) -> (Library, Option<String>) {
+    match store.load() {
+        Opened::New => (first_library(desk), None),
+        Opened::Read(lib) => (lib, None),
+        Opened::Unreadable(Some(kept)) => {
+            (first_library(desk), Some(unreadable_notice(&kept)))
+        }
+        Opened::Unreadable(None) => {
+            let text = format!(
+                "The file with your notebooks can't be read, and it can't be renamed to keep it. Nothing you write is saved until it can: close Pen Notes and make a copy of this file.\n\n{}",
+                store.library_path().display()
+            );
+            (first_library(desk), Some(text))
+        }
+    }
+}
+
+fn unreadable_notice(kept: &Path) -> String {
+    format!("The file with your notebooks can't be read, so Pen Notes starts from an empty one and keeps the old file here:\n\n{}", kept.display())
+}
+
+fn first_library(desk: &mut crate::desk::Desk) -> Library {
+    let lib = Library::first();
+    let nb = &lib.notebooks[0];
+    desk.fresh.insert(nb.id.clone(), nb.name.clone());
+    lib
+}
+
 fn sample_picture() -> egui::ColorImage {
     let (w, h) = (200usize, 150usize);
     let mut px = Vec::with_capacity(w * h);
@@ -5648,170 +5033,8 @@ fn sample_picture() -> egui::ColorImage {
     egui::ColorImage::new([w, h], px)
 }
 
-/// A shadow, or none on an e-ink screen (there it's only a grey smudge, slow to draw).
-fn soft_shadow(s: egui::epaint::Shadow) -> egui::epaint::Shadow {
-    if crate::ink::eink() { egui::epaint::Shadow::NONE } else { s }
-}
-
-pub fn setup_style(ctx: &egui::Context, dark: bool) {
-    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    let t = Theme::of(dark);
-    let r8 = CornerRadius::same(8);
-    v.panel_fill = t.bar;
-    v.window_fill = t.raised;
-    v.window_stroke = egui::Stroke::new(1.0, t.line);
-    v.window_corner_radius = CornerRadius::same(16);
-    v.menu_corner_radius = CornerRadius::same(12);
-    v.window_shadow = soft_shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 34 }) });
-    v.popup_shadow = soft_shadow(egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 30 }) });
-    v.extreme_bg_color = if dark { Color32::from_rgb(0x13, 0x13, 0x16) } else { Color32::from_rgb(0xF6, 0xF4, 0xF0) };
-    v.faint_bg_color = t.hover;
-    v.hyperlink_color = t.accent_text;
-    v.selection.bg_fill = t.accent_soft;
-    v.selection.stroke = egui::Stroke::new(1.0, t.accent_text);
-    v.override_text_color = None;
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, t.fg);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, t.line);
-    for (w, fill) in [
-        (&mut v.widgets.inactive, t.button),
-        (&mut v.widgets.hovered, t.button_hover),
-        (&mut v.widgets.active, t.button_hover),
-        (&mut v.widgets.open, t.button_hover),
-    ] {
-        w.corner_radius = r8;
-        w.weak_bg_fill = fill;
-        w.bg_fill = fill;
-        w.bg_stroke = egui::Stroke::NONE;
-        w.expansion = 0.0;
-    }
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, t.fg);
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.5, t.fg);
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.5, t.fg);
-    ctx.set_visuals(v);
-    // E-ink: soft edges only blur into grey specks there, and every in-between frame of an
-    // animation is another slow redraw of the screen.
-    let eink = crate::ink::eink();
-    ctx.tessellation_options_mut(|o| o.feathering = !eink);
-    ctx.global_style_mut(|s| {
-        // Menus, windows and sections open at once.
-        s.animation_time = 0.0;
-        s.scroll_animation = if eink { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
-        s.spacing.button_padding = vec2(12.0, 6.0);
-        s.spacing.item_spacing = vec2(8.0, 7.0);
-        s.spacing.menu_margin = egui::Margin::same(8);
-        s.spacing.window_margin = egui::Margin::same(20);
-        s.spacing.interact_size.y = 30.0;
-        use egui::TextStyle as T;
-        s.text_styles.insert(T::Body, FontId::proportional(14.5));
-        s.text_styles.insert(T::Button, FontId::proportional(14.5));
-        s.text_styles.insert(T::Small, FontId::proportional(12.0));
-        s.text_styles.insert(T::Heading, FontId::proportional(21.0));
-    });
-}
-
-/// The app's colours for light and dark mode.
-#[derive(Clone, Copy)]
-struct Theme {
-    /// Behind the pages and the library.
-    desk: Color32,
-    /// Header and page list.
-    bar: Color32,
-    /// Toolbar, dialogs, menus, cards.
-    raised: Color32,
-    line: Color32,
-    fg: Color32,
-    dim: Color32,
-    hover: Color32,
-    button: Color32,
-    button_hover: Color32,
-    /// Accent as a soft background (selected tool, selected option).
-    accent_soft: Color32,
-    /// Accent for text and outlines, readable on this mode's backgrounds.
-    accent_text: Color32,
-}
-
-impl Theme {
-    fn of(dark: bool) -> Self {
-        if dark {
-            Self {
-                desk: Color32::from_rgb(0x16, 0x16, 0x19),
-                bar: Color32::from_rgb(0x1D, 0x1D, 0x21),
-                raised: Color32::from_rgb(0x26, 0x26, 0x2B),
-                line: Color32::from_rgb(0x33, 0x33, 0x3A),
-                fg: Color32::from_rgb(0xEC, 0xEC, 0xEF),
-                dim: Color32::from_rgb(0x8E, 0x8E, 0x98),
-                hover: Color32::from_rgb(0x2F, 0x2F, 0x36),
-                button: Color32::from_rgb(0x2C, 0x2C, 0x32),
-                button_hover: Color32::from_rgb(0x37, 0x37, 0x3F),
-                accent_soft: Color32::from_rgb(0x35, 0x35, 0x63),
-                accent_text: Color32::from_rgb(0xA5, 0xA5, 0xFF),
-            }
-        } else {
-            Self {
-                desk: Color32::from_rgb(0xEC, 0xEA, 0xE5),
-                bar: Color32::from_rgb(0xFA, 0xF9, 0xF6),
-                raised: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                line: Color32::from_rgb(0xE2, 0xDF, 0xD8),
-                fg: Color32::from_rgb(0x1C, 0x1C, 0x1F),
-                dim: Color32::from_rgb(0x7A, 0x77, 0x70),
-                hover: Color32::from_rgb(0xF1, 0xEF, 0xEA),
-                button: Color32::from_rgb(0xE3, 0xE0, 0xD9),
-                button_hover: Color32::from_rgb(0xD8, 0xD4, 0xCC),
-                accent_soft: Color32::from_rgb(0xE4, 0xE4, 0xFB),
-                accent_text: Color32::from_rgb(0x40, 0x40, 0xB8),
-            }
-        }
-    }
-}
-
-fn desk_color(dark: bool) -> Color32 {
-    Theme::of(dark).desk
-}
-fn fg_color(dark: bool) -> Color32 {
-    Theme::of(dark).fg
-}
-fn dim_color(dark: bool) -> Color32 {
-    Theme::of(dark).dim
-}
-
-/// A filled accent button for the main action of a screen or dialog.
-fn primary_button(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(text).color(Color32::WHITE).strong()).fill(ACCENT).corner_radius(8))
-}
-
-fn separator_v(ui: &mut Ui, dark: bool) {
-    let (r, _) = ui.allocate_exact_size(vec2(1.0, 24.0), Sense::hover());
-    ui.painter().rect_filled(r, 0.0, Theme::of(dark).line);
-}
-
 fn icon_button(ui: &mut Ui, selected: bool, tip: &str, fg: Color32, draw: impl FnOnce(&Painter, Rect, Color32)) -> egui::Response {
     icon_button_ex(ui, selected, tip, fg, draw)
-}
-
-/// A folder: a soft card with a tab and a sheet of paper peeking out.
-fn draw_folder_card(p: &Painter, r: Rect, dark: bool, hov: f32, tint: Color32) {
-    let front = if dark { tint.lerp_to_gamma(Color32::from_rgb(0x26, 0x26, 0x2B), 0.35) } else { tint.lerp_to_gamma(Color32::WHITE, 0.45) };
-    let back = if dark { tint.lerp_to_gamma(Color32::BLACK, 0.35) } else { tint.lerp_to_gamma(Color32::WHITE, 0.1) };
-    let paper = if dark { Color32::from_rgb(0xDA, 0xDA, 0xE6) } else { Color32::WHITE };
-    let body_top = r.top() + r.height() * 0.30;
-    let body = Rect::from_min_max(pos2(r.left(), body_top), pos2(r.right(), r.top() + r.height() * 0.86));
-    let shadow = egui::epaint::Shadow { offset: [0, (4.0 + 4.0 * hov) as i8], blur: (12.0 + 8.0 * hov) as u8, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 35 }) };
-    p.add(soft_shadow(shadow).as_shape(body, CornerRadius::same(14)));
-    let tab = Rect::from_min_size(pos2(body.left() + 10.0, body_top - 16.0), vec2(body.width() * 0.38, 28.0));
-    p.rect_filled(tab, CornerRadius::same(9), back);
-    p.rect_filled(body.translate(vec2(0.0, -8.0)), CornerRadius::same(14), back);
-    // The sheet inside peeks further out while the pointer is over the folder.
-    let rise = 10.0 * hov;
-    let sheet = Rect::from_min_max(pos2(body.left() + 14.0, body.top() - 18.0 - rise), pos2(body.right() - 14.0, body.top() + 30.0));
-    p.rect_filled(sheet, CornerRadius::same(4), paper);
-    for k in 0..3 {
-        let y = sheet.top() + 9.0 + k as f32 * 7.0;
-        p.line_segment([pos2(sheet.left() + 10.0, y), pos2(sheet.right() - 10.0 - k as f32 * 14.0, y)], egui::Stroke::new(1.5, tint.gamma_multiply(0.35)));
-    }
-    p.rect_filled(body, CornerRadius::same(14), front);
-    if hov > 0.0 {
-        p.rect_stroke(body, 14.0, egui::Stroke::new(2.0, tint.gamma_multiply(hov)), egui::StrokeKind::Outside);
-    }
 }
 
 /// "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago", or the date.
@@ -5849,8 +5072,6 @@ fn focus_once(ui: &Ui, r: &egui::Response) {
     }
 }
 
-/// Is this touch a finger (not the pen)? Only Android tells them apart.
-#[allow(unused_variables)]
 /// How much two or more fingers pinched between two frames (where each finger was, then where
 /// it is), and the point between them now. None unless the same fingers (two or more) are down
 /// in both: a finger landing or lifting makes the middle jump.
@@ -5874,7 +5095,23 @@ fn pinch(before: &HashMap<u64, Pos2>, after: &HashMap<u64, Pos2>) -> Option<(f32
     ((factor - 1.0).abs() > 1e-4).then_some((factor, c1))
 }
 
+/// Whether every finger and the pen are followed one by one, as Android tells them. (The tests can
+/// play Android on a computer.)
+fn on_android() -> bool {
+    #[cfg(test)]
+    if frame_tests::playing_android() {
+        return true;
+    }
+    cfg!(target_os = "android")
+}
+
+/// Is this touch a finger? (Only Android tells.)
+#[allow(unused_variables)]
 fn touch_is_finger(id: u64) -> bool {
+    #[cfg(test)]
+    if frame_tests::playing_android() {
+        return id < frame_tests::PEN;
+    }
     #[cfg(target_os = "android")]
     {
         !winit::platform::android::touch_is_pen(id)
@@ -5885,7 +5122,20 @@ fn touch_is_finger(id: u64) -> bool {
     }
 }
 
-/// Is this touch the pen come down to erase (its eraser end, or a side button held)?
+/// Is this touch the pen come down with a side button held?
+#[allow(unused_variables)]
+fn touch_is_side_button(id: u64) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        winit::platform::android::touch_is_side_button(id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// Is this touch the pen come down with its eraser end?
 #[allow(unused_variables)]
 fn touch_is_eraser(id: u64) -> bool {
     #[cfg(target_os = "android")]
@@ -5921,13 +5171,6 @@ fn pen_ever_seen() -> bool {
     }
 }
 
-fn draw_chevron_left(p: &Painter, r: Rect, c: Color32) {
-    let s = egui::Stroke::new(2.2, c);
-    let m = r.center();
-    p.line_segment([m + vec2(4.0, -8.0), m + vec2(-4.0, 0.0)], s);
-    p.line_segment([m + vec2(-4.0, 0.0), m + vec2(4.0, 8.0)], s);
-}
-
 /// Is something open over the pages, or is the pointer on something floating over them? Then the
 /// page takes no scrolling, zooming or new strokes: a menu or Popup, a dialog (Modal), or an
 /// area such as the symbols list or a text box's bar.
@@ -5943,77 +5186,6 @@ fn ui_open(ctx: &egui::Context) -> bool {
 /// Something floats over the pages at `p` (screen): a window, a menu, a text box's bar.
 fn ui_at(ctx: &egui::Context, p: Pos2) -> bool {
     ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
-}
-
-fn draw_sidebar_icon(p: &Painter, r: Rect, c: Color32) {
-    let s = egui::Stroke::new(1.8, c);
-    let b = Rect::from_center_size(r.center(), vec2(20.0, 16.0));
-    p.rect_stroke(b, 3.0, s, egui::StrokeKind::Middle);
-    p.line_segment([pos2(b.left() + 7.0, b.top()), pos2(b.left() + 7.0, b.bottom())], s);
-    for k in 0..3 {
-        let y = b.top() + 4.0 + k as f32 * 3.5;
-        p.line_segment([pos2(b.left() + 2.5, y), pos2(b.left() + 4.5, y)], egui::Stroke::new(1.2, c));
-    }
-}
-
-fn draw_more(p: &Painter, r: Rect, c: Color32) {
-    for k in -1..=1 {
-        p.circle_filled(r.center() + vec2(k as f32 * 6.0, 0.0), 1.9, c);
-    }
-}
-
-/// Σ, for "My symbols".
-fn draw_sigma_icon(p: &Painter, r: Rect, c: Color32) {
-    let r = r.shrink(1.5);
-    let pts = vec![
-        pos2(r.right(), r.top() + 2.0),
-        pos2(r.right(), r.top()),
-        pos2(r.left() + 1.0, r.top()),
-        pos2(r.center().x + 1.0, r.center().y),
-        pos2(r.left() + 1.0, r.bottom()),
-        pos2(r.right(), r.bottom()),
-        pos2(r.right(), r.bottom() - 2.0),
-    ];
-    p.add(Shape::line(pts, egui::Stroke::new(1.8, c)));
-}
-
-/// Axes and a curve, for "Insert a chart".
-fn draw_chart_icon(p: &Painter, r: Rect, c: Color32) {
-    let r = r.shrink(1.0);
-    p.add(Shape::line(vec![r.left_top(), r.left_bottom(), r.right_bottom()], egui::Stroke::new(1.6, c)));
-    let pts: Vec<Pos2> = (0..=16)
-        .map(|i| {
-            let t = i as f32 / 16.0;
-            pos2(r.left() + 3.0 + t * (r.width() - 4.0), r.center().y + 1.0 - (t * 6.0).sin() * (1.0 - t * 0.5) * r.height() * 0.32)
-        })
-        .collect();
-    p.add(Shape::line(pts, egui::Stroke::new(1.6, c)));
-}
-
-fn draw_plus(p: &Painter, r: Rect, c: Color32) {
-    let s = egui::Stroke::new(2.0, c);
-    let m = r.center();
-    p.line_segment([m - vec2(9.0, 0.0), m + vec2(9.0, 0.0)], s);
-    p.line_segment([m - vec2(0.0, 9.0), m + vec2(0.0, 9.0)], s);
-}
-
-fn draw_undo(p: &Painter, r: Rect, c: Color32, redo: bool) {
-    let s = egui::Stroke::new(1.8, c);
-    let m = r.center();
-    let f = if redo { -1.0 } else { 1.0 };
-    // A hook: arrow head on the top left (undo) or top right (redo), curving down.
-    let mut pts = Vec::new();
-    for k in 0..=14 {
-        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (k as f32 / 14.0);
-        pts.push(pos2(m.x + f * (-2.0 + a.cos() * 7.0), m.y + a.sin() * 6.0));
-    }
-    pts.push(pos2(m.x - f * 6.0, m.y + 6.0));
-    let head = pos2(m.x - f * 2.0 - f * 6.0, m.y - 6.0);
-    let mut full = vec![head];
-    full.extend(pts);
-    p.add(Shape::line(full, s));
-    p.line_segment([head, head + vec2(f * 4.0, -4.0)], s);
-    p.line_segment([head, head + vec2(f * 4.0, 4.0)], s);
 }
 
 fn draw_brush_sample(p: &Painter, r: Rect, b: Brush, ink: Color32) {
@@ -6044,6 +5216,17 @@ fn draw_brush_sample(p: &Painter, r: Rect, b: Brush, ink: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn androids_bars_take_their_space_from_the_window() {
+        let sides = |px| {
+            let m = safe_area(px, vec2(1280.0, 800.0), 2.0).0;
+            [m.left, m.top, m.right, m.bottom]
+        };
+        assert_eq!(sides([0, 0, 0, 120]), [0.0, 0.0, 0.0, 60.0]);
+        assert_eq!(sides([0, 48, 96, 0]), [0.0, 24.0, 48.0, 0.0]);
+        assert_eq!(sides([-4, 0, 0, 1500]), [0.0, 0.0, 0.0, 160.0]);
+    }
 
     #[test]
     fn fingers_moving_apart_zoom_in_around_the_point_between_them() {

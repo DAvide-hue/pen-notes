@@ -31,10 +31,10 @@ pub(super) fn icon_button_ex(ui: &mut Ui, selected: bool, tip: &str, fg: Color32
     let t = Theme::of(ui.visuals().dark_mode);
     let pressed = resp.is_pointer_button_down_on();
     if selected {
-        ui.painter().rect_filled(r, 10.0, t.accent_soft);
+        paint_picked(ui.painter(), r, &t);
     }
     if pressed || resp.hovered() && !selected {
-        ui.painter().rect_filled(r, 10.0, t.hover.gamma_multiply(if pressed { 1.6 } else { 1.0 }));
+        ui.painter().rect_filled(r, 0.0, t.hover.gamma_multiply(if pressed { 1.6 } else { 1.0 }));
     }
     let color = if selected { t.accent_text } else { fg };
     draw(ui.painter(), r.shrink(7.0), color);
@@ -42,19 +42,19 @@ pub(super) fn icon_button_ex(ui: &mut Ui, selected: bool, tip: &str, fg: Color32
 }
 
 /// The pen sizes: the picked one sits on a soft disc.
-pub(super) fn thickness_row(ui: &mut Ui, step: &mut usize, fg: Color32, dark: bool) {
-    let t = Theme::of(dark);
+pub(super) fn thickness_row(ui: &mut Ui, step: &mut usize) {
+    let t = Theme::of(ui.visuals().dark_mode);
     for i in 0..PEN_WIDTHS.len() {
-        let (r, resp) = ui.allocate_exact_size(vec2(24.0, 32.0), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
         let selected = *step == i;
         if resp.is_pointer_button_down_on() || resp.hovered() && !selected {
-            ui.painter().circle_filled(r.center(), 11.5, t.hover);
+            ui.painter().circle_filled(r.center(), 14.0, t.hover);
         }
         if selected {
-            ui.painter().circle_filled(r.center(), 11.5, t.accent_soft);
+            ui.painter().circle(r.center(), 14.0, t.accent_soft, t.picked_line);
         }
         let d = 2.5 + pen_width(i) * 1.6;
-        ui.painter().circle_filled(r.center(), d / 2.0, if selected { t.accent_text } else { fg });
+        ui.painter().circle_filled(r.center(), d / 2.0, if selected { t.accent_text } else { t.fg });
         if resp.on_hover_text(format!("Size {} ({:.1} pt)", i + 1, pen_width(i))).clicked() {
             *step = i;
         }

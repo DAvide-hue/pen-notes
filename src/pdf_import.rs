@@ -173,7 +173,7 @@ mod tests {
             width: 4.0,
             points: vec![InkPoint { x: 100.0, y: 100.0, w: 1.0 }, InkPoint { x: 400.0, y: 300.0, w: 1.0 }],
         });
-        let opts = crate::pdf::PdfOptions { background_color: true, background_pattern: true };
+        let opts = crate::pdf::PdfOptions { background_color: true, background_pattern: true, margin: true };
         let bytes = crate::pdf::notebook_pdf(&nb, &[0, 1], opts, |_| None);
         let progress = Arc::new(Mutex::new(Progress::default()));
         let pages = render_all(bytes, &progress).expect("renders");
@@ -194,7 +194,7 @@ mod tests {
         for (k, y) in [(Kind::Bode, 20.0), (Kind::Phase, 420.0)] {
             nb.pages[0].pictures.push(Picture { id: new_id(), x: 20.0, y, w: 555.0, h: 380.0, diagram: Some(Box::new(Diagram::new(k))), text: None, table: None });
         }
-        let opts = crate::pdf::PdfOptions { background_color: true, background_pattern: true };
+        let opts = crate::pdf::PdfOptions { background_color: true, background_pattern: true, margin: true };
         let bytes = crate::pdf::notebook_pdf(&nb, &[0], opts, |_| None);
         let progress = Arc::new(Mutex::new(Progress::default()));
         let pages = render_all(bytes, &progress).expect("renders");
@@ -218,7 +218,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let opts = crate::pdf::PdfOptions { background_color: true, background_pattern: true };
+        let opts = crate::pdf::PdfOptions { background_color: true, background_pattern: true, margin: true };
         let all: Vec<usize> = (0..nb.pages.len()).collect();
         let bytes = crate::pdf::notebook_pdf(&nb, &all, opts, |_| None);
         let progress = Arc::new(Mutex::new(Progress::default()));
@@ -244,7 +244,7 @@ mod tests {
         nb.pages[0].strokes.push(hl(vec![(100.0, 100.0), (300.0, 100.0)]));
         nb.pages[0].strokes.push(hl(vec![(200.0, 104.0), (400.0, 104.0)]));
         nb.pages[0].strokes.push(hl((0..300).map(|i| { let t = i as f32 * 0.05; (100.0 + t * 15.0 + (t * 2.6).sin() * 25.0, 300.0 + (t * 5.0).sin() * 4.0) }).collect()));
-        let opts = crate::pdf::PdfOptions { background_color: true, background_pattern: false };
+        let opts = crate::pdf::PdfOptions { background_color: true, background_pattern: false, margin: true };
         let bytes = crate::pdf::notebook_pdf(&nb, &[0], opts, |_| None);
         let progress = Arc::new(Mutex::new(Progress::default()));
         let pages = render_all(bytes, &progress).expect("renders");

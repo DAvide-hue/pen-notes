@@ -6,7 +6,7 @@ use super::*;
 use crate::shapes::{self, Editable};
 
 /// How long a finger stays still on the page before it counts as touching and holding.
-pub(super) const LONG_PRESS: f64 = 0.5;
+pub(super) use crate::resting::LONG_PRESS;
 /// How far (screen points) from a handle a press still takes it: a fingertip, a pen tip; and
 /// how near it must be to take it even inside a selection that could be moved instead.
 const HANDLE_REACH_FINGER: f32 = 26.0;
@@ -320,14 +320,14 @@ fn reshape(pg: &mut Page, grip: Grip, b: Rect, start: Pos2, strokes: &[(usize, S
 
 /// The turning handle: a circle with a curved arrow.
 fn paint_turn_handle(painter: &Painter, at: Pos2) {
-    painter.circle(at, 11.0, Color32::WHITE, egui::Stroke::new(1.5, SELECTION));
+    painter.circle(at, 11.0, Color32::WHITE, egui::Stroke::new(1.5, accent()));
     let (r, a0, a1) = (5.0, -0.6f32, 4.0f32);
     let arc: Vec<Pos2> = (0..=16).map(|k| a0 + (a1 - a0) * k as f32 / 16.0).map(|a| at + vec2(a.cos(), a.sin()) * r).collect();
     let end = arc[arc.len() - 1];
-    painter.add(Shape::line(arc, egui::Stroke::new(1.6, SELECTION)));
+    painter.add(Shape::line(arc, egui::Stroke::new(1.6, accent())));
     let dir = vec2(-a1.sin(), a1.cos());
     let side = vec2(-dir.y, dir.x);
-    painter.add(Shape::convex_polygon(vec![end + dir * 3.2, end - dir * 1.2 + side * 2.8, end - dir * 1.2 - side * 2.8], SELECTION, egui::Stroke::NONE));
+    painter.add(Shape::convex_polygon(vec![end + dir * 3.2, end - dir * 1.2 + side * 2.8, end - dir * 1.2 - side * 2.8], accent(), egui::Stroke::NONE));
 }
 
 /// What's under `q` (page points) on a page, topmost first: ink (a clean closed shape also by
@@ -450,7 +450,7 @@ impl PenNotesApp {
             }
             None => {
                 self.selection = None;
-                self.paste_menu = None;
+                self.close_menus();
             }
         }
     }
@@ -479,7 +479,7 @@ impl PenNotesApp {
     /// selected picks the next thing underneath), or clears the selection on an empty spot. A
     /// clean shape that meets others is picked with them; tapped again, on its own.
     pub(super) fn tap_select(&mut self, page: usize, q: Pos2, scale: f32) -> bool {
-        self.paste_menu = None;
+        self.close_menus();
         let hits = self.things_at(page, q, TAP_REACH / scale.max(0.1));
         let current = self.selection.as_ref().filter(|s| s.page == page).and_then(only_thing);
         let in_joined = |i: usize| self.selection.as_ref().is_some_and(|s| s.page == page && s.joined && s.strokes.contains(&i));
@@ -513,6 +513,7 @@ impl PenNotesApp {
         self.selection = None;
         let pg = &self.nb().pages[page];
         if self.ink_clipboard.is_some() || !pg.strokes.is_empty() || !pg.pictures.is_empty() {
+            self.close_menus();
             self.paste_menu = Some((page, q));
         }
     }
@@ -539,7 +540,7 @@ impl PenNotesApp {
             for &i in &sel.strokes {
                 if let Some(s) = pg.strokes.get(i) {
                     let pts: Vec<Pos2> = s.points.iter().map(|p| xf.to_screen(p.x, p.y)).collect();
-                    painter.add(Shape::line(pts, egui::Stroke::new(1.5, SELECTION.gamma_multiply(0.8))));
+                    painter.add(Shape::line(pts, egui::Stroke::new(1.5, accent().gamma_multiply(0.8))));
                 }
             }
         } else if let Some(b) = selection_bounds(pg, sel) {
@@ -555,31 +556,31 @@ impl PenNotesApp {
                     vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
                 }
             };
-            dashed_polyline(painter, &outline, true, egui::Stroke::new(1.2, SELECTION));
+            dashed_polyline(painter, &outline, true, egui::Stroke::new(1.2, accent()));
         }
         for (g, at) in &handles {
             match g {
                 Grip::Side(_) => {
-                    painter.circle_filled(*at, 4.5, SELECTION);
+                    painter.circle_filled(*at, 4.5, accent());
                 }
                 Grip::Rotate => paint_turn_handle(painter, *at),
                 _ => {
-                    painter.circle(*at, 5.5, Color32::WHITE, egui::Stroke::new(1.5, SELECTION));
+                    painter.circle(*at, 5.5, Color32::WHITE, egui::Stroke::new(1.5, accent()));
                 }
             }
         }
         // Being turned: the middle it turns round, and by how much.
         if let Some(Active::Reshape { grip: Grip::Rotate, bounds, turn, .. }) = &self.active {
             let c = xf.to_screen(bounds.center().x, bounds.center().y);
-            let st = egui::Stroke::new(1.4, SELECTION);
+            let st = egui::Stroke::new(1.4, accent());
             painter.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], st);
             painter.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 6.0)], st);
             if let (Some(t), Some(p)) = (turn, self.last_pointer) {
                 let text = format!("{:.0}\u{00b0}", t.to_degrees());
-                let font = FontId::proportional(13.0);
+                let font = ui_font(13.0);
                 let galley = painter.layout_no_wrap(text, font, Color32::WHITE);
                 let r = Rect::from_center_size(p - vec2(0.0, 34.0), galley.size() + vec2(14.0, 8.0));
-                painter.rect_filled(r, 8.0, Color32::from_rgb(0x26, 0x26, 0x2B));
+                painter.rect_filled(r, 0.0, Theme::of(self.lib.dark_mode).bubble);
                 painter.galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
             }
         }
@@ -592,12 +593,12 @@ impl PenNotesApp {
             return;
         }
         let p = self.page_xf(view, page).to_screen(q.x, q.y);
-        painter.circle_filled(p, 9.0, SELECTION.gamma_multiply(0.25));
-        painter.circle_stroke(p, 9.0, egui::Stroke::new(1.5, SELECTION));
+        painter.circle_filled(p, 9.0, accent().gamma_multiply(0.25));
+        painter.circle_stroke(p, 9.0, egui::Stroke::new(1.5, accent()));
     }
 
     /// Where the selection is on screen (with its handles), if it's in view.
-    fn selection_screen_rect(&self, view: Rect) -> Option<Rect> {
+    pub(super) fn selection_screen_rect(&self, view: Rect) -> Option<Rect> {
         let sel = self.selection.as_ref()?;
         let pg = self.nb().pages.get(sel.page)?;
         let b = selection_bounds(pg, sel)?;
@@ -609,6 +610,10 @@ impl PenNotesApp {
     /// words, as on a tablet. Shown only while nothing is being drawn or dragged.
     pub(super) fn edit_menus(&mut self, ctx: &egui::Context, view: Rect, now: f64) {
         self.menu_rects.clear();
+        // Choosing a colour, or dragging a slider of the palette, is one step to undo.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.commit_recolor();
+        }
         // Out of the way while something is drawn, dragged or scrolled (the pen pressing the
         // menu itself draws nothing, so the menu stays for its tap).
         if self.active.is_some() || self.finger_edit.is_some() || self.text_editor.is_some() || self.finger_down.values().any(|d| d.moved) || self.fling.abs() > 30.0 || self.glide.is_some() {
@@ -619,21 +624,32 @@ impl PenNotesApp {
             Cut,
             Copy,
             Duplicate,
+            Color,
             Delete,
             Edit,
             Symbol,
             Paste,
             SelectAll,
         }
+        if self.quick_menu.is_some() {
+            return self.show_quick_menu(ctx, view, now);
+        }
+        if self.selection_colors.is_some() {
+            return self.show_selection_colors(ctx, view, now);
+        }
         let (items, anchor): (Vec<(Do, &str)>, Rect) = if let Some(r) = self.selection_screen_rect(view) {
             let mut items = Vec::new();
             if self.selected_chart().is_some() || self.selected_text().is_some() {
                 items.push((Do::Edit, "Edit"));
             }
-            items.extend([(Do::Cut, "Cut"), (Do::Copy, "Copy"), (Do::Duplicate, "Duplicate"), (Do::Delete, "Delete")]);
+            items.extend([(Do::Cut, "Cut"), (Do::Copy, "Copy"), (Do::Duplicate, "Duplicate")]);
+            if self.selection_color().is_some() {
+                items.push((Do::Color, "Colour"));
+            }
             if !self.selection_strokes().is_empty() {
                 items.push((Do::Symbol, "Save as symbol"));
             }
+            items.push((Do::Delete, "Delete"));
             (items, r)
         } else if let Some((page, q)) = self.paste_menu {
             if page >= self.nb().pages.len() {
@@ -651,10 +667,22 @@ impl PenNotesApp {
             return;
         };
         let dark = self.lib.dark_mode;
-        let font = FontId::proportional(14.0);
+        let font = ui_font(14.0);
         let (pad, h) = (13.0, 36.0);
         let widths: Vec<f32> = ctx.fonts_mut(|f| items.iter().map(|(_, t)| f.layout_no_wrap((*t).to_owned(), font.clone(), Color32::WHITE).size().x + 2.0 * pad).collect());
-        let w: f32 = widths.iter().sum::<f32>() + (items.len().saturating_sub(1)) as f32;
+        // In a narrow window it takes more than one row.
+        let mut cells: Vec<(usize, f32)> = Vec::new();
+        let (mut row, mut x, mut w) = (0, 0.0f32, 0.0f32);
+        for cw in &widths {
+            if x > 0.0 && x + cw > view.width() - 12.0 {
+                (row, x) = (row + 1, 0.0);
+            }
+            cells.push((row, x));
+            x += cw + 1.0;
+            w = w.max(x - 1.0);
+        }
+        let row_h = h;
+        let h = (row + 1) as f32 * row_h;
         let gap = 12.0;
         let mut top = anchor.top() - gap - h;
         if top < view.top() + 6.0 {
@@ -665,29 +693,26 @@ impl PenNotesApp {
         }
         let left = (anchor.center().x - w / 2.0).clamp(view.left() + 6.0, (view.right() - 6.0 - w).max(view.left() + 6.0));
         let rect = Rect::from_min_size(pos2(left, top), vec2(w, h));
-        let bg = if dark { Color32::from_rgb(0x3A, 0x3A, 0x42) } else { Color32::from_rgb(0x26, 0x26, 0x2B) };
+        let bg = Theme::of(dark).bubble;
         let mut chosen = None;
         egui::Area::new(egui::Id::new("edit-menu")).order(egui::Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
-            ui.painter().rect_filled(r, 10.0, bg);
-            let mut x = r.left();
+            ui.painter().rect_filled(r, 0.0, bg);
             for (k, ((what, text), w)) in items.iter().zip(&widths).enumerate() {
-                if k > 0 {
-                    ui.painter().line_segment([pos2(x, r.top() + 9.0), pos2(x, r.bottom() - 9.0)], egui::Stroke::new(1.0, Color32::from_white_alpha(46)));
-                    x += 1.0;
+                let (row, x) = cells[k];
+                let cell = Rect::from_min_size(r.min + vec2(x, row as f32 * row_h), vec2(*w, row_h));
+                if x > 0.0 {
+                    ui.painter().vline(cell.left() - 1.0, cell.top() + 9.0..=cell.bottom() - 9.0, egui::Stroke::new(1.0, Color32::from_white_alpha(46)));
                 }
-                let cell = Rect::from_min_size(pos2(x, r.top()), vec2(*w, h));
                 let resp = ui.interact(cell, ui.id().with(("edit-menu", k)), Sense::click());
                 if resp.is_pointer_button_down_on() {
-                    let rr = if k == 0 { CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 } } else if k + 1 == items.len() { CornerRadius { nw: 0, sw: 0, ne: 10, se: 10 } } else { CornerRadius::ZERO };
-                    ui.painter().rect_filled(cell, rr, Color32::from_white_alpha(34));
+                    ui.painter().rect_filled(cell, 0.0, Color32::from_white_alpha(34));
                 }
                 let color = if *what == Do::Delete { Color32::from_rgb(0xFF, 0x8A, 0x80) } else { Color32::WHITE };
                 ui.painter().text(cell.center(), Align2::CENTER_CENTER, *text, font.clone(), color);
                 if resp.clicked() {
                     chosen = Some(*what);
                 }
-                x += w;
             }
         });
         self.menu_rects.push(rect);
@@ -696,6 +721,7 @@ impl PenNotesApp {
             Do::Cut => self.copy_selection(ctx, true, now),
             Do::Copy => self.copy_selection(ctx, false, now),
             Do::Duplicate => self.duplicate_selection(now),
+            Do::Color => self.selection_colors = Some(false),
             Do::Delete => self.delete_selection(now),
             Do::Symbol => self.save_selection_as_symbol(now),
             Do::Edit => {

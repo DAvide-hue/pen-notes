@@ -7,6 +7,19 @@ account, no subscription, no ads, no tracking.
 
 ## What it does
 
+**Within reach**
+- **The pen case** down the side: your own pens, each with its colour and thickness, a highlighter,
+  the eraser and the lasso. Tap one to use it, tap it again to change it, or keep a finger on it
+  (or its number key, 1 to 8) while you write and the pen you had comes back when you let go. The
+  last slot has the hand, text, ruler and laser pointer, and "Arrange the pen case…".
+- **Notebooks as tabs**: up to eight open at once, each where you left it, with its own undo. `+`
+  is a new notebook to write in at once.
+- **The page numbers** down the other side: tap one to go there, tap the one in view for its menu,
+  hold one to see all the pages.
+- **A menu at the pen**: a tap with the pen's side button, or a right click, brings the case,
+  Undo, Paste and Select all to where you're writing.
+- It opens where you stopped, with the same pen, and works for the left hand too (Settings).
+
 **Writing**
 - Felt pen, fountain pen and calligraphy brush, with pressure (active pens on Android).
 - Highlighter that never gets darker where it overlaps, in any colour, and faded ink colours.
@@ -18,8 +31,8 @@ account, no subscription, no ads, no tracking.
 - Lasso to select, move, resize, recolour, copy and paste ink, also from one page to another:
   circling part of a stroke takes all of it. Or just tap a line, a shape or a picture to select
   it (with a finger too, on Android), pull its handles to stretch or resize it, each shape on its
-  own, and pick Cut, Copy, Duplicate or Delete from the small menu above it. Touch and hold the
-  page to paste there. With a keyboard: Ctrl/Cmd+C, X, V, Z, Y (or Shift+Z), A, D and Delete.
+  own, and pick Cut, Copy, Duplicate, Colour or Delete from the small menu above it. Touch and hold
+  the page to paste there. With a keyboard: Ctrl/Cmd+C, X, V, Z, Y (or Shift+Z), A, D and Delete.
 - **Hold to snap**: draw a line, circle, ellipse, triangle, rectangle or polygon and keep the pen
   still, and it becomes a clean shape. Keep holding and move to change its size or form (a circle becomes an
   ellipse, a rectangle a square), with its size in centimetres next to the pen. A shape started
@@ -30,12 +43,13 @@ account, no subscription, no ads, no tracking.
   every corner they share: pull one and everything joined there follows. Tap again to pick just
   one of them.
 - Ruler and laser pointer.
-- **Typed text**: pick the T tool, tap the page and type, with headings, bullets and to-do boxes.
+- **Typed text**: pick Text in the last slot of the pen case, tap the page and type, with headings, bullets and to-do boxes.
   On Android the on-screen keyboard works fully (accents, suggestions, swipe typing, dictation).
 - "Pen only" on Android: the pen writes, fingers scroll and zoom, a resting hand does nothing.
   The pen's side button (held) or its eraser end erases, and a pen held just above the screen
   shows where its ink will land.
 - **Tap with two fingers to undo, three to redo**, on any touch screen.
+- **An exercise book's look**, light or dark (the rules are in [DESIGN.md](DESIGN.md)).
 - **E-ink tablets** (Boox and others): recognised by themselves, with no animations or shadows,
   crisp ink and a clean refresh of the screen when the page changes. On Boox and other tablets
   that allow it, what you just wrote is redrawn cleanly a moment after the pen lifts, so the
@@ -45,17 +59,22 @@ account, no subscription, no ads, no tracking.
 - Blank, lined, squared or dotted paper in several colours, one page or two side by side (two
   when the screen is held sideways; turning it keeps your place).
 - **Flags**: tap the ribbon at the top of a page to flag it, then show only the flagged pages
-  (from the side bar or the ••• menu) or export just those as PDF.
+  (from the menu of the notebook's tab) or export just those as PDF.
 - Ready-made layouts: Cornell notes, daily, weekly and monthly planners, to-do lists, habit and
   budget trackers, meeting notes, lab reports, kanban boards, mind maps, music staves, millimetre
   and isometric paper and more.
 - **Tidy pages**: crooked lines are levelled, lined up and evenly spaced (on the rules on lined
   paper), drawings keep their place, and formulas stay whole: a fraction written one over the
-  other, exponents, indices and the limits of a sum go with their line. From the ••• menu, or by
+  other, exponents, indices and the limits of a sum go with their line. From the menu of the page, or by
   itself when you turn the page.
 - Editable charts: function plots, Bode, Nyquist, step response, pole–zero, root locus and phase
   portraits, with your own colours and trajectories.
-- My symbols: draw Σ, α, ∫ or a logo once, insert it anywhere.
+- My symbols (from the insert button, like charts): draw Σ, α, ∫ or a logo once, insert it anywhere.
+
+**The shelf**
+- Notebooks as covers, folders as index tabs. Drag a cover onto a folder to move it (with a finger,
+  hold it first), or select several to move, delete or save them as PDF together.
+- Find a notebook by typing part of its name, with or without capitals and accents.
 
 **Bringing notes in and out**
 - Import PDFs and write on them; export notebooks as PDF (into Downloads; on Android into
@@ -64,8 +83,8 @@ account, no subscription, no ads, no tracking.
   MyScript Notes / Nebo), pictures (long scrolls are cut into pages), Xournal++, InkML, Evernote
   (.enex), Google Keep (Takeout), Word, OpenDocument, Markdown, HTML, text and ZIP archives. For
   formats that are closed, the app says how to export them from the app that made them.
-- **Spreadsheets**: Excel (.xlsx), OpenDocument (.ods) and CSV files, from Import or "Insert
-  spreadsheet…" in the ••• menu: every sheet becomes a table to write on, the way a spreadsheet
+- **Spreadsheets**: Excel (.xlsx), OpenDocument (.ods) and CSV files, from Import on the
+  shelf or the insert button: every sheet becomes a table to write on, the way a spreadsheet
   app shows it (column letters, row numbers, grid, column widths, merged cells, hidden rows and
   columns left out), with numbers, currencies, percentages and dates as formatted in the file. Big
   sheets go on as many pages as they need; tables stay sharp at any zoom and go into exported PDFs
@@ -73,7 +92,8 @@ account, no subscription, no ads, no tracking.
 - Optional sync between devices through your own Google Drive, by itself once it's set up (see
   [GOOGLE-DRIVE.md](GOOGLE-DRIVE.md)).
 
-A short tour shows all this the first time the app opens ("Tour of the app" brings it back).
+A short tour shows the essentials the first time the app opens ("Tour", on the shelf, brings it
+back).
 
 ## Install
 
@@ -131,7 +151,8 @@ Pen Notes is free software: you can share it and change it under the terms of th
 with no warranty. If you give a changed version to others, you must share its source code under the
 same licence, so Pen Notes and every copy of it stay free.
 
-`vendor/winit` is a copy of
+The letters of the interface are [Andika](https://software.sil.org/andika/) by SIL (Open Font
+License, in `assets/fonts`). `vendor/winit` is a copy of
 [winit](https://github.com/rust-windowing/winit) 0.30.13 (Apache-2.0) that also tells pens from
 fingers on Android.
 

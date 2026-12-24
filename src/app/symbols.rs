@@ -67,7 +67,7 @@ impl PenNotesApp {
         let start = chain.map(|c| c.2).unwrap_or(x);
         self.last_symbol = selection_bounds(&self.nb().pages[page], &sel).map(|b| (page, b, start));
         self.selection = Some(sel);
-        self.tool = Tool::Lasso;
+        self.switch_to(Tool::Lasso);
         self.push_undo(page, before);
         self.touch(now);
     }
@@ -116,15 +116,13 @@ impl PenNotesApp {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(t.raised)
+                    .fill(t.sheet)
                     .stroke(egui::Stroke::new(1.0, t.line))
-                    .corner_radius(14)
-                    .shadow(soft_shadow(egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 100 } else { 26 }) }))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(232.0);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("My symbols").strong());
+                            ui.label(egui::RichText::new("My symbols").bold());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("Close").clicked() {
                                     self.symbols_open = false;
@@ -142,7 +140,7 @@ impl PenNotesApp {
                                         for i in row * cols..((row + 1) * cols).min(self.lib.symbols.len()) {
                                             let sym = &self.lib.symbols[i];
                                             let (r, resp) = ui.allocate_exact_size(vec2(54.0, 54.0), Sense::click());
-                                            ui.painter().rect_filled(r, 10.0, if resp.hovered() { t.button_hover } else { t.hover });
+                                            ui.painter().rect_filled(r, 0.0, if resp.hovered() { t.button_hover } else { t.hover });
                                             paint_symbol(ui.painter(), sym, r.shrink(8.0), dark, sym.single_color().then_some(pen));
                                             let resp = resp.on_hover_text(format!("{} (tap to insert; right-click or hold for more)", sym.name));
                                             if resp.clicked() {
@@ -151,7 +149,7 @@ impl PenNotesApp {
                                             let id = sym.id.clone();
                                             let name = sym.name.clone();
                                             resp.context_menu(|ui| {
-                                                ui.label(egui::RichText::new(&name).strong());
+                                                ui.label(egui::RichText::new(&name).bold());
                                                 if ui.button("Rename\u{2026}").clicked() {
                                                     rename = Some((id.clone(), name.clone()));
                                                     ui.close();
@@ -213,7 +211,7 @@ impl PenNotesApp {
         let page_bg = display_color(self.nb().page_color, dark);
         let mut close: Option<bool> = None;
         let side = (ctx.content_rect().width() - 100.0).clamp(200.0, 320.0);
-        egui::Modal::new(egui::Id::new("symbol-pad")).show(ctx, |ui| {
+        modal(ctx, "symbol-pad").show(ctx, |ui| {
             ui.set_width(side + 20.0);
             ui.heading(if pad.replace.is_some() { "Draw the symbol again" } else { "New symbol" });
             ui.label(egui::RichText::new("Draw it between the two lines, the size you write. It uses your pen\u{2019}s colour when you insert it.").small().color(t.dim));
@@ -222,8 +220,8 @@ impl PenNotesApp {
             let scale = side / PAD_PT;
             let xf = Xf { origin: rect.min, scale };
             let p = ui.painter_at(rect);
-            p.rect_filled(rect, 10.0, page_bg);
-            p.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
+            p.rect_filled(rect, 0.0, page_bg);
+            p.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
             for y in [PAD_TOP_LINE, PAD_BASE_LINE] {
                 let yy = rect.min.y + y * scale;
                 dashed_polyline(&p, &[pos2(rect.min.x + 8.0, yy), pos2(rect.max.x - 8.0, yy)], false, egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(140, 140, 160, 110)));
@@ -265,7 +263,7 @@ impl PenNotesApp {
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!pad.strokes.is_empty(), egui::Button::new(egui::RichText::new("Save").color(Color32::WHITE).strong()).fill(ACCENT)).clicked() {
+                if ui.add_enabled(!pad.strokes.is_empty(), primary("Save")).clicked() {
                     close = Some(true);
                 }
                 if ui.button("Cancel").clicked() {
@@ -300,12 +298,12 @@ impl PenNotesApp {
         let now = ctx.input(|i| i.time);
         let dark = self.lib.dark_mode;
         let mut close: Option<bool> = None;
-        let modal = egui::Modal::new(egui::Id::new("symbol-name")).show(ctx, |ui| {
-            ui.set_width(320.0);
+        let modal = modal(ctx, "symbol-name").show(ctx, |ui| {
+            ui.set_width(fit(ui.ctx(), 320.0));
             ui.heading(if pr.rename.is_some() { "Rename symbol" } else { "Save as symbol" });
             if pr.rename.is_none() {
                 let (r, _) = ui.allocate_exact_size(vec2(300.0, 80.0), Sense::hover());
-                ui.painter().rect_filled(r, 10.0, display_color(self.nb().page_color, dark));
+                ui.painter().rect_filled(r, 0.0, display_color(self.nb().page_color, dark));
                 if let Some(sym) = Symbol::from_strokes("", &pr.strokes) {
                     paint_symbol(ui.painter(), &sym, r.shrink(10.0), dark, None);
                 }

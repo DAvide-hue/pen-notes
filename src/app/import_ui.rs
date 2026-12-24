@@ -175,7 +175,7 @@ impl PenNotesApp {
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, if self.pdf_job.is_some() { -96.0 } else { -24.0 }))
             .show(ctx, |ui| {
-                egui::Frame::new().fill(Color32::from_rgb(0x2A, 0x2A, 0x33)).corner_radius(16).inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| {
+                egui::Frame::new().fill(Theme::of(self.lib.dark_mode).bubble).inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| {
                     ui.set_width(340.0_f32.min(ctx.content_rect().width() - 60.0));
                     ui.horizontal(|ui| {
                         let what = if total == 0 {
@@ -197,12 +197,12 @@ impl PenNotesApp {
                     let sub = if made > 0 { format!("{current}  \u{b7}  {made} notebook{} so far", if made == 1 { "" } else { "s" }) } else { current };
                     ui.add(egui::Label::new(egui::RichText::new(sub).color(Color32::from_white_alpha(170)).size(12.0)).truncate());
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
-                    ui.painter().rect_filled(r, 2.0, Color32::from_white_alpha(40));
+                    ui.painter().rect_filled(r, 0.0, Color32::from_white_alpha(40));
                     let mut f = if total == 0 { 0.03 } else { done as f32 / total as f32 };
                     if let Some((d, t)) = pages.filter(|(_, t)| *t > 0) {
                         f += d as f32 / t as f32 / total.max(1) as f32;
                     }
-                    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f.clamp(0.03, 1.0), r.height())), 2.0, ACCENT);
+                    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f.clamp(0.03, 1.0), r.height())), 0.0, Theme::of(self.lib.dark_mode).bubble_accent);
                 });
             });
         if stop {
@@ -235,13 +235,13 @@ impl PenNotesApp {
             }
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
-        let folder = self.folder_view.clone();
+        let folder = self.shelf.folder();
         let mut keep = true;
         let mut start: Vec<PathBuf> = Vec::new();
         #[allow(unused_mut)]
         let mut settings_failed = false;
         let width = (ctx.content_rect().width() - 48.0).clamp(300.0, 640.0);
-        let modal = egui::Modal::new(egui::Id::new("import-notes")).show(ctx, |ui| {
+        let modal = modal(ctx, "import-notes").show(ctx, |ui| {
             ui.set_width(width);
             ui.heading("Import notes");
             ui.add_space(2.0);
@@ -285,7 +285,7 @@ impl PenNotesApp {
                         d.settings_failed = true;
                         ui.add_space(6.0);
                         ui.colored_label(
-                            Color32::from_rgb(0xE0, 0x5A, 0x50),
+                            t.red,
                             "Android didn't open the settings page. Open it yourself: Settings \u{203a} Apps \u{203a} Pen Notes \u{203a} Permissions \u{203a} Files (or \u{201c}Special app access \u{203a} All files access\u{201d}).",
                         );
                     }
@@ -303,25 +303,25 @@ impl PenNotesApp {
                             let on = d.chosen.contains(path);
                             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
                             if on {
-                                ui.painter().rect_filled(r, 10.0, t.accent_soft);
+                                paint_picked(ui.painter(), r, &t);
                             } else if resp.hovered() {
-                                ui.painter().rect_filled(r, 10.0, t.hover);
+                                ui.painter().rect_filled(r, 0.0, t.hover);
                             }
                             let check = Rect::from_center_size(pos2(r.left() + 22.0, r.center().y), vec2(18.0, 18.0));
                             if on {
-                                ui.painter().rect_filled(check, 5.0, ACCENT);
+                                ui.painter().rect_filled(check, 0.0, accent());
                                 let c = check.center();
-                                ui.painter().add(egui::Shape::line(vec![c + vec2(-4.5, 0.0), c + vec2(-1.2, 3.5), c + vec2(4.8, -3.8)], egui::Stroke::new(2.0, Color32::WHITE)));
+                                ui.painter().add(egui::Shape::line(vec![c + vec2(-4.5, 0.0), c + vec2(-1.2, 3.5), c + vec2(4.8, -3.8)], egui::Stroke::new(2.0, t.on_accent)));
                             } else {
-                                ui.painter().rect_stroke(check, 5.0, egui::Stroke::new(1.5, t.dim), egui::StrokeKind::Inside);
+                                ui.painter().rect_stroke(check, 0.0, egui::Stroke::new(1.5, t.dim), egui::StrokeKind::Inside);
                             }
                             let (label, color) = tag(import::kind_of(&name));
                             let icon = Rect::from_min_size(pos2(r.left() + 42.0, r.top() + 9.0), vec2(26.0, 30.0));
-                            ui.painter().rect_filled(icon, 4.0, color);
-                            ui.painter().text(icon.center(), Align2::CENTER_CENTER, label, FontId::proportional(8.0), Color32::WHITE);
+                            ui.painter().rect_filled(icon, 0.0, color);
+                            ui.painter().text(icon.center(), Align2::CENTER_CENTER, label, ui_font(8.0), Color32::WHITE);
                             let clip = ui.painter().with_clip_rect(Rect::from_min_max(pos2(icon.right() + 10.0, r.top()), pos2(r.right() - 8.0, r.bottom())));
-                            clip.text(pos2(icon.right() + 10.0, r.top() + 16.0), Align2::LEFT_CENTER, &name, FontId::proportional(14.0), t.fg);
-                            clip.text(pos2(icon.right() + 10.0, r.top() + 34.0), Align2::LEFT_CENTER, format!("{parent}  \u{b7}  {}", ago(ms)), FontId::proportional(11.5), t.dim);
+                            clip.text(pos2(icon.right() + 10.0, r.top() + 16.0), Align2::LEFT_CENTER, &name, ui_font(14.0), t.fg);
+                            clip.text(pos2(icon.right() + 10.0, r.top() + 34.0), Align2::LEFT_CENTER, format!("{parent}  \u{b7}  {}", ago(ms)), ui_font(11.5), t.dim);
                             if resp.clicked() {
                                 if on {
                                     d.chosen.remove(path);
@@ -334,24 +334,24 @@ impl PenNotesApp {
                     ui.add_space(8.0);
                     let n = d.chosen.len();
                     let label = if n == 0 { "Choose files to import".to_owned() } else { format!("Import {n} file{}", if n == 1 { "" } else { "s" }) };
-                    if ui.add_enabled(n > 0, egui::Button::new(egui::RichText::new(label).color(Color32::WHITE).strong()).fill(ACCENT).corner_radius(8)).clicked() {
+                    if ui.add_enabled(n > 0, primary(label)).clicked() {
                         start = d.files.iter().map(|(p, _)| p.clone()).filter(|p| d.chosen.contains(p)).collect();
                     }
                 }
             }
 
             ui.add_space(14.0);
-            ui.label(egui::RichText::new("WHAT PEN NOTES READS").size(11.0).strong().color(t.dim));
+            ui.label(section("What Pen Notes reads", t.dim));
             ui.add_space(2.0);
             for (what, how) in FORMATS {
                 let mut job = egui::text::LayoutJob::default();
-                let font = FontId::proportional(14.0);
+                let font = ui_font(14.0);
                 job.append(what, 0.0, egui::TextFormat { font_id: font.clone(), color: t.fg, ..Default::default() });
                 job.append(&format!("  \u{2014}  {how}"), 0.0, egui::TextFormat { font_id: font, color: t.dim, ..Default::default() });
                 ui.label(job);
             }
             ui.add_space(12.0);
-            ui.label(egui::RichText::new("COMING FROM ANOTHER APP?").size(11.0).strong().color(t.dim));
+            ui.label(section("Coming from another app?", t.dim));
             ui.add_space(2.0);
             let guide_h = (ctx.content_rect().height() * 0.3).clamp(120.0, 300.0);
             egui::ScrollArea::vertical().id_salt("import-guides").max_height(guide_h).show(ui, |ui| {
@@ -393,7 +393,7 @@ impl PenNotesApp {
         let mut open: Option<String> = None;
         let mut show_folder = false;
         let width = (ctx.content_rect().width() - 48.0).clamp(300.0, 560.0);
-        let modal = egui::Modal::new(egui::Id::new("import-report")).show(ctx, |ui| {
+        let modal = modal(ctx, "import-report").show(ctx, |ui| {
             ui.set_width(width);
             ui.heading(if rep.stopped { "Import stopped" } else { "Import finished" });
             ui.add_space(4.0);
@@ -407,7 +407,7 @@ impl PenNotesApp {
                 }
                 s
             };
-            ui.label(egui::RichText::new(summary).size(16.0).strong().color(t.fg));
+            ui.label(egui::RichText::new(summary).size(16.0).bold().color(t.fg));
             let left_out = rep.log.iter().filter(|l| l.result.is_err()).count();
             if left_out > 0 {
                 ui.label(egui::RichText::new(format!("{left_out} file{} left out \u{2014} see why below.", if left_out == 1 { "" } else { "s" })).color(t.dim));
@@ -423,7 +423,7 @@ impl PenNotesApp {
                         let c = if l.result.is_ok() { Color32::from_rgb(0x2E, 0x9E, 0x4F) } else { Color32::from_rgb(0xE3, 0x9A, 0x12) };
                         ui.painter().circle_filled(r.center(), 4.0, c);
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(&l.file).strong().color(t.fg));
+                            ui.label(egui::RichText::new(&l.file).bold().color(t.fg));
                             let text = match &l.result {
                                 Ok(s) => s.clone(),
                                 Err(e) => e.clone(),
@@ -452,22 +452,12 @@ impl PenNotesApp {
             keep = false;
         }
         if let Some(id) = open {
-            if let Some(i) = self.lib.notebooks.iter().position(|n| n.id == id) {
-                self.lib.current = i;
-                self.screen = Screen::Editor;
-                self.scroll_y = 0.0;
-                self.scroll_x = 0.0;
-                self.zoom = 1.0;
-                self.selection = None;
-                self.undo.clear();
-                self.redo.clear();
-                self.touch_local(now);
-            }
+            self.open_notebook(&id, now);
             keep = false;
         }
         if show_folder {
-            if rep.folder.is_some() {
-                self.folder_view = rep.folder.clone();
+            if let Some(f) = rep.folder.clone() {
+                self.shelf.at = shelf::Where::Folder(f);
             }
             self.screen = Screen::Library;
             keep = false;

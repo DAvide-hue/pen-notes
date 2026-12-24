@@ -48,7 +48,7 @@ pub fn display_color(c: [u8; 4], dark: bool) -> Color32 {
     Color32::from_rgba_unmultiplied((r2 * 255.0) as u8, (g2 * 255.0) as u8, (b2 * 255.0) as u8, c[3])
 }
 
-pub fn paint_page_background(painter: &Painter, xf: &Xf, nb: &Notebook, dark: bool, thumbnail: bool) {
+pub fn paint_page_background(painter: &Painter, xf: &Xf, nb: &Notebook, dark: bool, thumbnail: bool, margin: bool) {
     let rect = xf.page_rect();
     painter.rect_filled(rect, 0.0, display_color(nb.page_color, dark));
     let guide = display_color(GUIDE_COLOR, dark);
@@ -61,6 +61,10 @@ pub fn paint_page_background(painter: &Painter, xf: &Xf, nb: &Notebook, dark: bo
             while y < PAGE_H {
                 painter.line_segment([xf.to_screen(0.0, y), xf.to_screen(PAGE_W, y)], stroke);
                 y += LINE_SPACING;
+            }
+            if margin {
+                let red = if eink() { Color32::from_gray(0x77) } else { display_color(MARGIN_COLOR, dark) };
+                painter.line_segment([xf.to_screen(MARGIN_X, 0.0), xf.to_screen(MARGIN_X, PAGE_H)], egui::Stroke::new(line_w * 1.3, red));
             }
         }
         Pattern::Grid => {

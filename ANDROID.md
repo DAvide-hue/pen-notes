@@ -4,7 +4,7 @@ Android 8.0 or newer. Install it from F-Droid (once it's there) or with the APK 
 page: copy it to the phone or tablet and open it (allow "install unknown apps" when asked).
 
 One finger writes with the current tool, two fingers scroll between pages and pinch to zoom. With
-an active pen, "Pen only" (••• menu) lets only the pen write: fingers scroll and zoom, and a
+an active pen, "Pen only" (Settings) lets only the pen write: fingers scroll and zoom, and a
 hand resting on the screen does nothing. In that mode a finger tap on a line, a shape or a picture
 selects it (pull its handles to change it, drag it to move it, tap again to pick what's under it),
 and touching and holding an empty spot gives Paste and Select all. A hardware keyboard works as on
@@ -12,14 +12,15 @@ a computer: Ctrl+C, X, V, Z, Y, A, D, Delete, and keys held down repeat.
 
 Tap the page with two fingers to undo, with three to redo. Hold the pen's side button while you
 write (or turn the pen round, if it has an eraser end) to erase; the tool comes back when the pen
-lifts. A pen held just above the screen shows a dot where its ink will land, and hovering over
+lifts. A tap with the side button held brings the pens, Undo and Paste to where the pen is. A pen
+held just above the screen shows a dot where its ink will land, and hovering over
 a button shows what it does (not on e-ink, where every move would redraw the screen).
 
 Buttons take one tap even with a hand on the screen, and a tap may slide a little (16 points,
 about 2.5 mm) and still count: some pens, TCL's T-Pen for one, touch the screen a moment before
 the tip lands. A touch Android cancels as a palm leaves no ink.
 
-On an e-ink tablet the app turns on "E-ink screen" (••• menu) by itself: no animations or
+On an e-ink tablet the app turns on "E-ink screen" (Settings) by itself: no animations or
 shadows, crisp ink, and the screen is drawn again only when something changes, with one clean
 refresh when you turn the page or change screen ("Refresh the screen" in the same menu does it by
 hand). The pen keeps up best with the tablet's own fast mode: on a Boox, choose Fast or Ultrafast
@@ -36,9 +37,10 @@ for Pen Notes in the E-Ink Center. To see what the app found, run
 single pen tap picks a tool (also one that slides a little), shapes and lines snap clean, a finger
 tap selects a shape and its handles reshape it, the lasso takes a whole stroke, copy and paste work
 by touch and by keyboard, typing works and a held Delete key keeps deleting, and that the app sits
-idle without using the processor. Screenshots of each step go to `dist/ui-test/`. Run `adb root`
-first to include a held hardware Backspace, two- and three-finger taps and the pen's side button
-(sent straight to the emulator's touchscreen).
+idle without using the processor. It also checks what is around the page (the pen case, the page
+numbers, the tabs, the shelf) and counts the taps the everyday things take. `--only first`,
+`writing`, `layout` or `shelf` runs one part. Screenshots of each step go to `dist/ui-test/`. It
+makes adb run as root on the emulator, for the touches that `adb shell input` can't make.
 
 Needs the Android SDK (`ANDROID_HOME`) with a platform and build-tools, NDK 27 (`ANDROID_NDK_ROOT`,
 found by itself under `$ANDROID_HOME/ndk`), a Java JDK (`JAVA_HOME`), Rust with
@@ -51,7 +53,7 @@ calls open-source readers such as KOReader make, looked up by name (a tablet wit
 skips the refresh; no closed SDK is used). `build.rs` compiles them with `javac` and the SDK's
 `d8` into the app's library. If they're missing the app still builds, with a warning: the
 on-screen keyboard only types plain letters and e-ink screens aren't recognised by themselves (the
-option in the ••• menu still works).
+option in Settings still works).
 
 ## The signing key
 

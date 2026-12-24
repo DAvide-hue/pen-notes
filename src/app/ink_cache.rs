@@ -1,7 +1,7 @@
 //! The ink of a page kept as ready-made triangles from one frame to the next.
 //!
 //! Every frame used to turn every stroke of every page in view, and of every page picture in the
-//! side bar, into triangles again. Now a page's triangles are kept while its ink, the zoom and the
+//! small ones, into triangles again. Now a page's triangles are kept while its ink, the zoom and the
 //! colours stay the same, and only moved along when the page scrolls. While writing, a frame then
 //! only works out the stroke being written: that keeps the pen up with the hand on a slow tablet
 //! (e-ink ones above all) and saves battery everywhere.
@@ -16,7 +16,7 @@ use egui::{Pos2, Rect, Shape, vec2};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Which page: its notebook (hashed id), its number, and whether it's the side bar's picture.
+/// Which page: its notebook (hashed id), its number, and whether it's one of the small pictures.
 pub(super) type PageKey = (u64, usize, bool);
 
 #[derive(Default)]

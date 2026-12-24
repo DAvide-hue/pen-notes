@@ -409,12 +409,16 @@ impl<T: 'static> EventLoop<T> {
                     }
                     return input_status;
                 }
-                // Pen Notes: a pen comes down to erase with its eraser end, or with a button on its
-                // side held.
+                // Pen Notes: a pen comes down with its eraser end, or with a button on its side held.
                 let buttons = motion_event.button_state();
-                let erasing = |tool: android_activity::input::ToolType| {
-                    tool == android_activity::input::ToolType::Eraser
-                        || (is_pen(tool) && (buttons.stylus_primary() || buttons.stylus_secondary()))
+                let how = |tool: android_activity::input::ToolType| {
+                    if tool == android_activity::input::ToolType::Eraser {
+                        crate::platform::android::PEN_ERASER
+                    } else if is_pen(tool) && (buttons.stylus_primary() || buttons.stylus_secondary()) {
+                        crate::platform::android::PEN_BUTTON
+                    } else {
+                        0
+                    }
                 };
                 let starting = matches!(motion_event.action(), MotionAction::Down | MotionAction::PointerDown);
 
@@ -484,7 +488,7 @@ impl<T: 'static> EventLoop<T> {
                         let id = crate::platform::android::touch_id(
                             pointer.pointer_id() as u64,
                             is_pen(pointer.tool_type()),
-                            starting.then(|| erasing(pointer.tool_type())),
+                            starting.then(|| how(pointer.tool_type())),
                         );
                         let event = event::Event::WindowEvent {
                             window_id,

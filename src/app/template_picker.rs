@@ -37,9 +37,9 @@ pub(super) struct TemplatePicker {
 }
 
 impl TemplatePicker {
-    pub fn new(mode: PickerMode, current: Option<Template>, next_number: usize) -> Self {
+    pub fn new(mode: PickerMode, current: Option<Template>, next_number: usize, paper: Pattern) -> Self {
         let choice = match (&mode, current) {
-            (PickerMode::NewNotebook { .. }, _) => Choice::Paper(Pattern::Grid),
+            (PickerMode::NewNotebook { .. }, _) => Choice::Paper(paper),
             (_, Some(t)) if t.kind != Kind::Unknown => Choice::Layout(t.kind),
             _ => Choice::Plain,
         };
@@ -92,7 +92,7 @@ impl PenNotesApp {
             PickerMode::ChangePage { page } => self.nb().pages.get(*page).and_then(|p| p.template),
         };
         let n = self.lib.notebooks.len() + 1;
-        self.template_picker = Some(TemplatePicker::new(mode, current, n));
+        self.template_picker = Some(TemplatePicker::new(mode, current, n, self.desk.paper.0));
     }
 
     pub(super) fn template_picker_window(&mut self, ctx: &egui::Context) {
@@ -101,7 +101,7 @@ impl PenNotesApp {
         let dark = self.lib.dark_mode;
         let t = Theme::of(dark);
         let page_color = match pk.mode {
-            PickerMode::NewNotebook { .. } => PAGE_COLORS[0].0,
+            PickerMode::NewNotebook { .. } => self.desk.paper.1,
             _ => self.nb().page_color,
         };
         let nb_pattern = match pk.mode {
@@ -112,7 +112,7 @@ impl PenNotesApp {
         let mut confirm = false;
         let screen = ctx.content_rect();
         let width = (screen.width() - 48.0).clamp(300.0, 880.0);
-        let modal = egui::Modal::new(egui::Id::new("template-picker")).show(ctx, |ui| {
+        let modal = modal(ctx, "template-picker").show(ctx, |ui| {
             ui.set_width(width);
             let title = match pk.mode {
                 PickerMode::NewNotebook { .. } => "New notebook",
@@ -124,7 +124,7 @@ impl PenNotesApp {
             if let PickerMode::NewNotebook { .. } = pk.mode {
                 ui.horizontal(|ui| {
                     ui.label("Name");
-                    let r = ui.add(egui::TextEdit::singleline(&mut pk.name).desired_width(280.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut pk.name).align(egui::Align2::LEFT_CENTER).desired_width(280.0));
                     crate::keyboard::note(ui.ctx(), &r, &pk.name, crate::keyboard::Kind::Line);
                     text_menu(&r, &mut pk.name, false, true);
                     if r.changed() {
@@ -188,13 +188,6 @@ impl PenNotesApp {
                             let sel = shown(selected);
                             let hov = shown(resp.hovered());
                             let page_r = Rect::from_min_size(r.min + vec2(0.0, -3.0 * hov), vec2(CARD_W, page_h));
-                            let shadow = egui::epaint::Shadow {
-                                offset: [0, (2.0 + 4.0 * hov) as i8],
-                                blur: (8.0 + 8.0 * hov) as u8,
-                                spread: 0,
-                                color: Color32::from_black_alpha(if dark { 120 } else { 28 }),
-                            };
-                            ui.painter().add(soft_shadow(shadow).as_shape(page_r, CornerRadius::same(4)));
                             let p = ui.painter_at(page_r);
                             let xf = Xf { origin: page_r.min, scale: CARD_W / PAGE_W };
                             match choice {
@@ -202,7 +195,7 @@ impl PenNotesApp {
                                     let mut nb = Notebook::new("");
                                     nb.pattern = if let Choice::Paper(pat) = choice { *pat } else { nb_pattern };
                                     nb.page_color = page_color;
-                                    paint_page_background(&p, &xf, &nb, dark, true);
+                                    paint_page_background(&p, &xf, &nb, dark, true, self.desk.margin);
                                 }
                                 Choice::Layout(kind) => {
                                     p.rect_filled(page_r, 0.0, display_color(page_color, dark));
@@ -212,14 +205,14 @@ impl PenNotesApp {
                                 }
                             }
                             if sel > 0.0 {
-                                ui.painter().rect_stroke(page_r.expand(1.0 + 2.0 * sel), 6.0, egui::Stroke::new(2.5, t.accent_text.gamma_multiply(sel)), egui::StrokeKind::Outside);
+                                ui.painter().rect_stroke(page_r.expand(1.0 + 2.0 * sel), 0.0, egui::Stroke::new(2.5, t.accent_text.gamma_multiply(sel)), egui::StrokeKind::Outside);
                             } else {
-                                ui.painter().rect_stroke(page_r, 2.0, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Outside);
+                                ui.painter().rect_stroke(page_r, 0.0, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Outside);
                             }
                             let clip = ui.painter().with_clip_rect(Rect::from_min_max(pos2(r.left(), r.top() + page_h), pos2(r.right() + 4.0, r.bottom())));
                             let name_c = if selected { t.accent_text } else { t.fg };
-                            clip.text(pos2(r.left() + 1.0, r.top() + page_h + 14.0), Align2::LEFT_CENTER, *name, FontId::proportional(12.5), name_c);
-                            let g = ui.painter().layout(blurb.to_string(), FontId::proportional(10.5), t.dim, CARD_W);
+                            clip.text(pos2(r.left() + 1.0, r.top() + page_h + 14.0), Align2::LEFT_CENTER, *name, ui_font(12.5), name_c);
+                            let g = ui.painter().layout(blurb.to_string(), ui_font(10.5), t.dim, CARD_W);
                             clip.galley(pos2(r.left() + 1.0, r.top() + page_h + 23.0), g, t.dim);
                             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 pk.choice = *choice;
@@ -227,7 +220,7 @@ impl PenNotesApp {
                                 if pk.name_auto {
                                     pk.name = match choice {
                                         Choice::Layout(k) => k.name().to_string(),
-                                        _ => format!("Notebook {}", self.lib.notebooks.len() + 1),
+                                        _ => tabs::free_name(&self.lib.notebooks),
                                     };
                                 }
                             }
@@ -261,7 +254,7 @@ impl PenNotesApp {
                         if ui.button("\u{2039}").on_hover_text("Earlier").clicked() {
                             pk.day = tpl.previous().date.unwrap_or(pk.day);
                         }
-                        ui.label(egui::RichText::new(tpl.date_label().unwrap_or_default()).strong());
+                        ui.label(egui::RichText::new(tpl.date_label().unwrap_or_default()).bold());
                         if ui.button("\u{203a}").on_hover_text("Later").clicked() {
                             pk.day = tpl.next().date.unwrap_or(pk.day);
                         }
@@ -277,7 +270,7 @@ impl PenNotesApp {
                     if ui.button("\u{2212}").clicked() && pk.count > 1 {
                         pk.count -= 1;
                     }
-                    ui.label(egui::RichText::new(pk.count.to_string()).strong());
+                    ui.label(egui::RichText::new(pk.count.to_string()).bold());
                     if ui.button("+").clicked() && pk.count < pk.max_count() {
                         pk.count += 1;
                     }
@@ -344,22 +337,18 @@ impl PenNotesApp {
         };
         match &pk.mode {
             PickerMode::NewNotebook { folder } => {
-                let name = if pk.name.trim().is_empty() { format!("Notebook {}", self.lib.notebooks.len() + 1) } else { pk.name.trim().to_string() };
+                let name = if pk.name.trim().is_empty() { tabs::free_name(&self.lib.notebooks) } else { pk.name.trim().to_string() };
                 let mut nb = Notebook::new(&name);
                 nb.folder = folder.clone();
                 if let Choice::Paper(p) = pk.choice {
                     nb.pattern = p;
+                    nb.page_color = self.desk.paper.1;
+                    self.desk.paper.0 = p;
                 }
                 nb.pages = pages(pk.count);
+                let id = nb.id.clone();
                 self.lib.notebooks.push(nb);
-                self.lib.current = self.lib.notebooks.len() - 1;
-                self.screen = Screen::Editor;
-                self.scroll_y = 0.0;
-                self.scroll_x = 0.0;
-                self.zoom = 1.0;
-                self.selection = None;
-                self.undo.clear();
-                self.redo.clear();
+                self.open_notebook(&id, now);
                 self.touch(now);
                 self.sync_dirty = true;
             }
@@ -368,8 +357,8 @@ impl PenNotesApp {
                 let new = pages(pk.count);
                 let n = new.len();
                 self.nb_mut().pages.splice(at..at, new);
-                self.undo.clear();
-                self.redo.clear();
+                let id = self.nb().id.clone();
+                self.undo.forget(&id);
                 self.selection = None;
                 self.touch(now);
                 self.go_to_page(at, now);

@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Page size in points (A4 portrait).
 pub const PAGE_W: f32 = 595.0;
@@ -59,6 +61,9 @@ pub const PAGE_COLORS: [([u8; 4], &str); 4] = [
     ([0xE8, 0xF0, 0xFB, 0xFF], "Sky"),
 ];
 
+/// The red margin of ruled pages: how far in, and its colour.
+pub const MARGIN_X: f32 = 2.0 * LINE_SPACING;
+pub const MARGIN_COLOR: [u8; 4] = [0xE5, 0x8A, 0x83, 0xFF];
 /// Colour of ruled lines, grid and dots.
 pub const GUIDE_COLOR: [u8; 4] = [0xCC, 0xCC, 0xD3, 0xFF];
 
@@ -240,7 +245,7 @@ impl Notebook {
             folder: None,
             modified: now_ms(),
             name: name.to_owned(),
-            pattern: Pattern::Grid,
+            pattern: Pattern::Lines,
             page_color: PAGE_COLORS[0].0,
             pages: vec![Page::default()],
         }
@@ -340,6 +345,12 @@ impl Symbol {
 }
 
 impl Library {
+    /// For somebody new: one notebook, its page ready to write on.
+    pub fn first() -> Self {
+        Self { notebooks: vec![Notebook::new("Notebook 1")], folders: Vec::new(), ..Self::sample() }
+    }
+
+    /// Some notebooks, for tests and screenshots.
     pub fn sample() -> Self {
         let mut nb = Notebook::new("Quick notes");
         nb.pages = vec![sample_page(0), sample_page(1), Page::default()];
@@ -436,6 +447,13 @@ impl Library {
         self.deleted.retain(|d| d.id != id);
         self.deleted.push(Deleted { id: id.to_owned(), at: now_ms() });
     }
+
+    /// Like [`Self::forget`], but only for the notebook as it was at `modified`: if another
+    /// device has written in it since, it stays.
+    pub fn forget_as_it_was(&mut self, id: &str, modified: i64) {
+        self.deleted.retain(|d| d.id != id);
+        self.deleted.push(Deleted { id: id.to_owned(), at: modified });
+    }
 }
 
 /// A few hand-like strokes so a new notebook isn't empty.
@@ -502,15 +520,28 @@ fn sample_page(n: usize) -> Page {
 #[derive(Clone)]
 pub struct Store {
     pub dir: PathBuf,
+    /// The library file here couldn't be read and is still in its place: it's set aside before
+    /// anything is saved there.
+    unread: Arc<AtomicBool>,
+}
+
+/// What `Store::load` found.
+pub enum Opened {
+    /// No library yet: the first start on this device.
+    New,
+    Read(Library),
+    /// There is one, but it can't be read. It's kept here (None: it couldn't be set aside, and is
+    /// where it was).
+    Unreadable(Option<PathBuf>),
 }
 
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(dir.join("pictures"));
-        Self { dir }
+        Self { dir, unread: Default::default() }
     }
 
-    fn library_path(&self) -> PathBuf {
+    pub fn library_path(&self) -> PathBuf {
         self.dir.join("library.json")
     }
 
@@ -518,18 +549,54 @@ impl Store {
         self.dir.join("pictures").join(format!("{id}.png"))
     }
 
-    pub fn load(&self) -> Option<Library> {
-        let text = std::fs::read_to_string(self.library_path()).ok()?;
-        let mut lib: Library = serde_json::from_str(&text).ok()?;
+    pub fn load(&self) -> Opened {
+        self.load_after(set_aside)
+    }
+
+    fn load_after(&self, set_aside: fn(&Path) -> Option<PathBuf>) -> Opened {
+        let read = match std::fs::read(self.library_path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Opened::New,
+            Err(_) => None,
+            Ok(bytes) => serde_json::from_slice::<Library>(&bytes).ok(),
+        };
+        let Some(mut lib) = read else {
+            let kept = set_aside(&self.library_path());
+            self.unread.store(kept.is_none(), Ordering::Relaxed);
+            return Opened::Unreadable(kept);
+        };
         lib.tidy();
-        Some(lib)
+        Opened::Read(lib)
     }
 
     pub fn save(&self, lib: &Library) {
+        self.save_after(lib, set_aside);
+    }
+
+    fn save_after(&self, lib: &Library, set_aside: fn(&Path) -> Option<PathBuf>) {
+        if self.unread.load(Ordering::Relaxed) {
+            if set_aside(&self.library_path()).is_none() {
+                return;
+            }
+            self.unread.store(false, Ordering::Relaxed);
+        }
         if let Ok(text) = serde_json::to_string(lib) {
             let tmp = self.dir.join("library.json.tmp");
             if std::fs::write(&tmp, text).is_ok() {
                 let _ = std::fs::rename(&tmp, self.library_path());
+            }
+        }
+    }
+
+    /// What this device remembers apart from the notebooks (None: nothing saved yet).
+    pub fn load_desk(&self) -> Option<crate::desk::Desk> {
+        std::fs::read(self.dir.join("desk.json")).ok().map(|b| crate::desk::Desk::read(&String::from_utf8_lossy(&b)))
+    }
+
+    pub fn save_desk(&self, desk: &crate::desk::Desk) {
+        if let Ok(text) = serde_json::to_string(desk) {
+            let tmp = self.dir.join("desk.json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, self.dir.join("desk.json"));
             }
         }
     }
@@ -541,6 +608,16 @@ impl Store {
     pub fn save_picture(&self, id: &str, bytes: &[u8]) {
         let _ = std::fs::write(self.picture_path(id), bytes);
     }
+}
+
+/// Gives the file another name beside it, never one already taken. None: it couldn't be done.
+fn set_aside(file: &Path) -> Option<PathBuf> {
+    let stem = file.file_stem()?.to_str()?;
+    let kept = (1..)
+        .map(|n| file.with_file_name(if n == 1 { format!("{stem}-unreadable.json") } else { format!("{stem}-unreadable-{n}.json") }))
+        .find(|p| !p.exists())?;
+    std::fs::rename(file, &kept).ok()?;
+    Some(kept)
 }
 
 pub fn default_data_dir() -> Option<PathBuf> {
@@ -557,4 +634,86 @@ pub fn default_data_dir() -> Option<PathBuf> {
 pub fn is_png(path: &Path, bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x89, b'P', b'N', b'G'])
         || path.extension().map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty folder of its own for a test (never the real notebooks).
+    fn scratch(name: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!("pen-notes-store-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Store::new(dir)
+    }
+
+    /// The names of the files in the folder, in order (without `pictures`).
+    fn files(s: &Store) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&s.dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n != "pictures").collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn no_file_is_a_first_start() {
+        let s = scratch("new");
+        assert!(matches!(s.load(), Opened::New));
+        s.save(&Library::first());
+        assert_eq!(files(&s), ["library.json"]);
+        assert!(matches!(s.load(), Opened::Read(l) if l.notebooks.len() == 1));
+        assert_eq!(files(&s), ["library.json"]);
+    }
+
+    /// Cut short, not JSON, empty, not even text: kept as it is, whatever is saved afterwards.
+    #[test]
+    fn a_library_that_cant_be_read_is_kept() {
+        let whole = serde_json::to_vec(&Library::sample()).unwrap();
+        for (k, bytes) in [&whole[..whole.len() / 2], b"nonsense", b"", &[0xFF, 0xFE, 0, 7]].into_iter().enumerate() {
+            let s = scratch(&format!("damaged-{k}"));
+            std::fs::write(s.library_path(), bytes).unwrap();
+            let Opened::Unreadable(Some(kept)) = s.load() else { panic!("{k}: not noticed") };
+            assert_eq!(kept, s.dir.join("library-unreadable.json"));
+            s.save(&Library::first());
+            s.save(&Library::first());
+            assert_eq!(std::fs::read(&kept).unwrap(), bytes, "{k}");
+            assert!(matches!(s.load(), Opened::Read(_)));
+            assert_eq!(files(&s), ["library-unreadable.json", "library.json"]);
+        }
+    }
+
+    #[test]
+    fn a_second_unreadable_library_leaves_the_first_copy_alone() {
+        let s = scratch("twice");
+        for text in ["one", "two", "three"] {
+            std::fs::write(s.library_path(), text).unwrap();
+            assert!(matches!(s.load(), Opened::Unreadable(Some(_))));
+        }
+        let kept = ["library-unreadable.json", "library-unreadable-2.json", "library-unreadable-3.json"].map(|n| std::fs::read_to_string(s.dir.join(n)).unwrap());
+        assert_eq!(kept, ["one", "two", "three"]);
+    }
+
+    /// Another program may be holding the file at the start (Windows): nothing is saved over it,
+    /// and it's set aside as soon as it can be.
+    #[test]
+    fn nothing_is_saved_over_a_library_that_couldnt_be_set_aside() {
+        let s = scratch("held");
+        std::fs::write(s.library_path(), "held").unwrap();
+        assert!(matches!(s.load_after(|_| None), Opened::Unreadable(None)));
+        s.clone().save_after(&Library::first(), |_| None);
+        assert_eq!(std::fs::read_to_string(s.library_path()).unwrap(), "held");
+        s.save(&Library::first());
+        assert_eq!(std::fs::read_to_string(s.dir.join("library-unreadable.json")).unwrap(), "held");
+        assert!(matches!(s.load(), Opened::Read(_)));
+    }
+
+    /// A library that still has a look the person chose (there were several once) opens with everything in it, whatever is written there.
+    #[test]
+    fn the_look_never_keeps_a_library_from_opening() {
+        let lib = Library::sample();
+        for look in [serde_json::json!({"style": "Mist", "accent": "Clay", "corners": "Round"}), serde_json::json!(null), serde_json::json!("nonsense")] {
+            let mut v = serde_json::to_value(&lib).unwrap();
+            v["look"] = look;
+            assert_eq!(serde_json::from_value::<Library>(v).unwrap().notebooks.len(), lib.notebooks.len());
+        }
+    }
 }

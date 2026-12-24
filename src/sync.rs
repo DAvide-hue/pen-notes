@@ -966,4 +966,63 @@ mod tests {
         merge_docs(&mut c, &b);
         assert!(c.notebooks.iter().any(|n| n.id == "2"));
     }
+
+    /// A device whose library couldn't be read starts again from an empty notebook: the others lose
+    /// nothing, and it gets their notebooks back.
+    #[test]
+    fn starting_again_takes_nothing_from_the_other_devices() {
+        let mut theirs = Library::sample();
+        theirs.deleted = vec![Deleted { id: "gone".into(), at: 15 }];
+        let theirs = SyncDoc::of(&theirs);
+        let mut lib = Library::first();
+        let mut sent = SyncDoc::of(&lib);
+        merge_docs(&mut sent, &theirs);
+        merge_into(&mut lib, &sent);
+        for doc in [&sent, &SyncDoc::of(&lib)] {
+            for nb in &theirs.notebooks {
+                let text = serde_json::to_string(nb).unwrap();
+                assert!(doc.notebooks.iter().any(|n| serde_json::to_string(n).unwrap() == text), "{}", nb.name);
+            }
+            assert_eq!(doc.notebooks.len(), theirs.notebooks.len() + 1);
+            assert_eq!(doc.folders.len(), theirs.folders.len());
+            assert!(doc.deleted.iter().any(|d| d.id == "gone"));
+        }
+    }
+
+    /// Version 1.4.2 reads this file, and each device sends it again when its text differs: a field
+    /// that 1.4.2 doesn't know would be dropped there and come back from here, for ever.
+    #[test]
+    fn the_synced_file_has_the_fields_1_4_2_knows() {
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k.join(" ")
+        };
+        let mut n = nb("1", "Maths", 10);
+        n.folder = Some("f".into());
+        let picture = crate::model::Picture::image("p".into(), 0.0, 0.0, 10.0, 10.0);
+        let t = crate::templates::Template { kind: crate::templates::Kind::Cornell, tint: 0, date: None };
+        n.pages[0].pictures.push(picture.clone());
+        n.pages[0].background = Some(picture);
+        n.pages[0].template = Some(t);
+        n.pages[0].flagged = true;
+        let line = Stroke { brush: Brush::Felt, color: [0, 0, 0, 255], width: 2.0, points: vec![InkPoint { x: 1.0, y: 1.0, w: 1.0 }, InkPoint { x: 9.0, y: 9.0, w: 1.0 }] };
+        n.pages[0].strokes.push(line.clone());
+        let doc = SyncDoc {
+            notebooks: vec![n],
+            folders: vec![Folder { id: "f".into(), name: "School".into(), parent: Some("g".into()), modified: 1 }],
+            deleted: vec![Deleted { id: "2".into(), at: 15 }],
+            symbols: vec![Symbol::from_strokes("Sigma", &[line]).unwrap()],
+        };
+        let v = serde_json::to_value(&doc).unwrap();
+        assert_eq!(keys(&v), "deleted folders notebooks symbols");
+        assert_eq!(keys(&v["notebooks"][0]), "folder id modified name page_color pages pattern");
+        assert_eq!(keys(&v["notebooks"][0]["pages"][0]), "background flagged pictures strokes template");
+        assert_eq!(keys(&v["folders"][0]), "id modified name parent");
+        assert_eq!(keys(&v["deleted"][0]), "at id");
+        assert_eq!(keys(&v["symbols"][0]), "h id modified name strokes w");
+        for (name, p) in [("Blank", Pattern::Blank), ("Lines", Pattern::Lines), ("Grid", Pattern::Grid), ("Dots", Pattern::Dots)] {
+            assert_eq!(serde_json::to_value(p).unwrap(), name);
+        }
+    }
 }

@@ -5,29 +5,37 @@ Made for the "PenNotes_Tablet" virtual tablet (2560x1600, density 320, landscape
 android/emulator.sh starts. It WIPES the app's data on that device (pm clear) to start from the
 same notebook each time, so it refuses to run on anything but an emulator.
 
-    python3 android/ui-test.py [--no-install]
+    python3 android/ui-test.py [--no-install] [--only first|writing|layout|shelf]
 
-Installs dist/PenNotes.apk first (unless --no-install). Screenshots of each step go to
-dist/ui-test/. Exit code 1 if a check fails. Only Python's standard library is needed.
-Holding a hardware keyboard's Backspace, two- and three-finger taps, pinching and the pen's side
-button are tried only when adb runs as root (`adb root`, which the emulator allows): they need the
-emulator's own keyboard and touchscreen devices.
+"first" is the first start and how many taps the everyday things take, "writing" the page (ink,
+selection, typing, erasing), "layout" what is around it (the pen case, the page numbers, the
+tabs), "shelf" the notebooks and folders. All but "first" begin with the notebooks of
+android/ui-test-library.json. Installs dist/PenNotes.apk first (unless --no-install). Screenshots
+of each step go to dist/ui-test/. Exit code 1 if a check fails. Only Python's standard library is
+needed. It makes adb run as root (the emulator allows it), to put those notebooks in place and for
+what `input` can't do: several fingers, the pen's side button, a key held down.
 """
-import math, os, struct, subprocess, sys, time, zlib
+import base64, math, os, struct, subprocess, sys, time, zlib
 
 PKG = "com.craftanything.pennotes"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADB = os.path.join(os.environ.get("ANDROID_HOME", os.path.expanduser("~/Library/Android/sdk")), "platform-tools", "adb")
 OUT = os.path.join(ROOT, "dist", "ui-test")
 # Screen pixels on the PenNotes_Tablet (1 pt = 2 px).
-TOOLS = {"hand": 313, "pen": 398, "highlighter": 478, "eraser": 558, "lasso": 638, "text": 717, "ruler": 797, "laser": 878}
-TOOL_Y = 177
-NEW_PAGE = (2420, 56)
-LEFT_PAGE = (400, 300, 1420, 1300)    # page 1 (above the spot where messages show)
-RIGHT_PAGE = (1480, 300, 2495, 1470)  # page 2, blank once "+" adds it
+SLOTS = ["pen", "blue", "red", "highlighter", "eraser", "lasso", "more"]  # the case, from the top
+TOOLS = {name: (52, 140 + 96 * i) for i, name in enumerate(SLOTS)}
+PICKED_X = (120, 134)                 # only what is picked sticks out this far
+STRIP_X = 2512                        # the page numbers, down the right edge
+NEW_PAGE = (STRIP_X, 1432)            # above Android's taskbar
+FIRST_TAB = (190, 46)
+TEXT_ROW = (290, 828)                 # "Text" behind the case's three dots
+LEFT_PAGE = (330, 300, 1270, 1300)    # page 1, right of its margin (above where messages show)
+RIGHT_PAGE = (1450, 300, 2395, 1470)  # page 2, blank once "+" adds it
 GBOARD_DELETE = (2424, 947)
-MENU_BG = (0x3A, 0x3A, 0x42)          # the edit menu (dark theme)
+MENU_BG = (0x34, 0x46, 0x6F)          # the edit menu (`bubble` in theme.rs, dark)
 results = []
+taps = [0]                            # how many taps so far, by finger or pen
+restarts = []
 
 
 def adb(*args, check=True):
@@ -79,6 +87,7 @@ def check(name, ok, note=""):
 
 
 def stylus_tap(x, y):
+    taps[0] += 1
     sh(f"input stylus motionevent DOWN {x} {y}; input stylus motionevent UP {x} {y}")
 
 
@@ -108,18 +117,24 @@ class Raw:
     def at(self, x, y):
         return [self.ev(3, 53, round(x * 32767 / 2559)), self.ev(3, 54, round(y * 32767 / 1599))]
 
+    def together(self, evs):
+        """One command that sends all these events: a `sendevent` each takes long enough on a busy
+        computer for a hand to seem to land well after the pen."""
+        data = b"".join(struct.pack("<qqHHi", 0, 0, *map(int, e.split()[2:])) for e in evs)
+        return f"echo {base64.b64encode(data).decode()} | base64 -d > {self.dev}"
+
     def lift(self, n):
-        cmds = [c for i in range(n) for c in (self.ev(3, 47, i), self.ev(3, 57, -1))]
+        evs = [e for i in range(n) for e in (self.ev(3, 47, i), self.ev(3, 57, -1))]
         self.tid += 10
-        return cmds + [self.ev(0, 0, 0)]
+        return [self.together(evs + [self.ev(0, 0, 0)])]
 
     def fingers_tap(self, points, run=True):
         """Fingers coming down together on these points and lifting at once (or, with
         run=False, the commands for it)."""
-        cmds = []
+        evs = []
         for i, (x, y) in enumerate(points):
-            cmds += [self.ev(3, 47, i), self.ev(3, 57, self.tid + i), self.ev(3, 55, 0)] + self.at(x, y) + [self.ev(3, 58, 600)]
-        cmds += [self.ev(0, 0, 0), "sleep 0.08"] + self.lift(len(points))
+            evs += [self.ev(3, 47, i), self.ev(3, 57, self.tid + i), self.ev(3, 55, 0)] + self.at(x, y) + [self.ev(3, 58, 600)]
+        cmds = [self.together(evs + [self.ev(0, 0, 0)]), "sleep 0.08"] + self.lift(len(points))
         return sh("; ".join(cmds)) if run else cmds
 
     def pinch(self, cx, cy, r0, r1, steps=14):
@@ -140,17 +155,44 @@ class Raw:
         for k, (x, y) in enumerate(pts):
             start = [self.ev(3, 57, self.tid), self.ev(3, 55, 1)] if k == 0 else []
             cmds += [self.ev(3, 47, 0)] + start + self.at(x, y) + [self.ev(3, 58, 700), self.ev(0, 0, 0)]
-        cmds += self.lift(1)[:-1] + ([self.ev(1, 0x14B, 0)] if button else []) + [self.ev(0, 0, 0)]
+        cmds += self.lift(1) + ([self.ev(1, 0x14B, 0), self.ev(0, 0, 0)] if button else [])
         sh("; ".join(cmds + list(then)))
 
 
+    def hold_and_pen(self, finger, pts, finger_first=False):
+        """A finger stays on `finger` while the pen writes along `pts`; then both lift, the
+        finger first if `finger_first`."""
+        touch = [self.ev(3, 47, 0), self.ev(3, 57, self.tid), self.ev(3, 55, 0)] + self.at(*finger) + [self.ev(3, 58, 600), self.ev(0, 0, 0), "sleep 0.15"]
+        pen = []
+        for k, (x, y) in enumerate(pts):
+            start = [self.ev(3, 57, self.tid + 1), self.ev(3, 55, 1)] if k == 0 else []
+            pen += [self.ev(3, 47, 1)] + start + self.at(x, y) + [self.ev(3, 58, 700), self.ev(0, 0, 0)]
+            if finger_first and k == len(pts) - 2:
+                pen += [self.ev(3, 47, 0), self.ev(3, 57, -1), self.ev(0, 0, 0), "sleep 0.1"]
+        up = lambda slot: [self.ev(3, 47, slot), self.ev(3, 57, -1), self.ev(0, 0, 0)]
+        self.tid += 10
+        sh("; ".join(touch + pen + up(1) + ([] if finger_first else ["sleep 0.1"] + up(0))))
+
+
 def tap(x, y):
+    taps[0] += 1
     sh(f"input touchscreen tap {x} {y}")
 
 
 def keys(*names):
     sh("input keycombination " + " ".join(names) if len(names) > 1 else "input keyevent " + names[0])
     time.sleep(0.7)
+
+
+def restart():
+    """Closes the app for good and opens it again."""
+    keys("KEYCODE_HOME")
+    time.sleep(1)
+    sh(f"am force-stop {PKG}")
+    sh(f"am start -W -n {PKG}/android.app.NativeActivity")
+    time.sleep(3)
+    restarts.append(1)
+    return Shot(f"39-opened-again-{len(restarts)}")
 
 
 def wobbly(corners, per=12, k=7):
@@ -178,12 +220,17 @@ def arches(x, base, h, n):
     return [(round(px + slant * (base - py)), round(py)) for px, py in pts]
 
 
+def page_number(i):
+    """Where the number of the page `i` (from 0) is on the strip, while it isn't scrolled."""
+    return STRIP_X, 131 + 62 * i
+
+
 def picked_tool(s):
-    """The tool drawn as picked: the one whose background differs from the others'."""
-    cols = {t: s.rgb(x - 30, TOOL_Y) for t, x in TOOLS.items()}
-    common = max(set(cols.values()), key=list(cols.values()).count)
-    odd = [t for t, c in cols.items() if c != common]
-    return odd[0] if len(odd) == 1 else None
+    """The tool that sticks out of the case."""
+    desk = s.rgb(146, 1400)
+    out = [n for n, (_, y) in TOOLS.items()
+           if sum(max(abs(a - b) for a, b in zip(s.rgb(x, yy), desk)) > 40 for x in range(*PICKED_X, 2) for yy in range(y - 24, y + 25, 2)) > 3]
+    return out[0] if len(out) == 1 else None
 
 
 def rect_edges(s, x0, y0, x1, y1):
@@ -233,33 +280,333 @@ def menu_items(before, after, x0, y0, x1, y1):
     return [((a + b) // 2, (top + bottom) // 2) for a, b in zip(bounds, bounds[1:])]
 
 
+def fresh_start(name, notebooks=True):
+    """The app as just installed, or with the test's notebooks (then the tour, two cards of it
+    after an update, is closed). Gives the first screen."""
+    # (Cleared while it's open, Android would also kill the start that follows.)
+    sh(f"am force-stop {PKG}")
+    time.sleep(1)
+    sh(f"pm clear {PKG}")
+    time.sleep(1)
+    adb("logcat", "-c")
+    if notebooks:
+        adb("push", os.path.join(ROOT, "android", "ui-test-library.json"), "/data/local/tmp/library.json")
+        files = f"/data/data/{PKG}/files"
+        sh(f"mkdir -p {files}/pen-notes; cp /data/local/tmp/library.json {files}/pen-notes/; chown -R $(stat -c %u:%g /data/data/{PKG}) {files}; restorecon -R {files}")
+    sh(f"am start -W -n {PKG}/android.app.NativeActivity")
+    time.sleep(3)
+    s = Shot(name)
+    if notebooks:
+        keys("KEYCODE_ESCAPE")
+    return s
+
+
+def no_crash(pid):
+    log = adb("logcat", "-d").decode(errors="replace")
+    crashed = [l for l in log.splitlines() if "panicked" in l or ("FATAL" in l and PKG in l)]
+    check("no crash, same process all along", not crashed and sh(f"pidof {PKG}").strip() == pid, crashed[0] if crashed else "")
+
+
 def main():
     if sh("getprop ro.kernel.qemu").strip() != "1":
         sys.exit("Not an emulator: this test wipes the app's data, so it only runs on one.")
     if "--no-install" not in sys.argv:
         adb("install", "-r", os.path.join(ROOT, "dist", "PenNotes.apk"))
-    sh(f"pm clear {PKG}")
-    adb("logcat", "-c")
-    sh(f"am start -W -n {PKG}/android.app.NativeActivity")
+    adb("root")
+    adb("wait-for-device")
+    only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""
+    for name, part in [("first", first), ("writing", writing), ("layout", layout), ("shelf", shelf)]:
+        if only in ("", name):
+            part()
+    failed = [n for n, ok in results if not ok]
+    print(f"\n{len(results) - len(failed)}/{len(results)} passed. Screenshots: {OUT}")
+    sys.exit(1 if failed else 0)
+
+
+def first():
+    """Somebody new; and the taps that the everyday things take."""
+    tour = fresh_start("70-tour", notebooks=False)
+    pid = sh(f"pidof {PKG}").strip()
+    keys("KEYCODE_ESCAPE")
+    s = Shot("71-ready-page")
+    check("the first start: the tour, over a ruled page ready to write on", tour.changed(s, 800, 400, 1700, 1100) > 1000 and s.count_bright(*LEFT_PAGE) < 30)
+
+    line = lambda y: stylus_path([(x, y) for x in range(400, 1201, 50)])
+    def ink(s, y):
+        """What colour the line at this height is."""
+        px = [s.rgb(x, y + d) for x in range(420, 1180, 20) for d in range(-4, 5, 2)]
+        r, g, b = max(px, key=sum)
+        return "white" if min(r, g, b) > 150 else "blue" if b > r + 60 and b > 120 else "yellow" if r > 60 and b < r - 30 else f"{(r, g, b)}"
+    raw = Raw()
+    n0 = taps[0]
+    line(500)
+    tap(*TOOLS["blue"])
+    line(560)
+    tap(*TOOLS["pen"])
+    line(620)
+    n1 = taps[0]
+    raw.hold_and_pen(TOOLS["blue"], [(x, 680) for x in range(400, 1201, 50)])
+    line(740)
+    raw.hold_and_pen(TOOLS["highlighter"], [(x, 860) for x in range(400, 1201, 50)])
+    line(980)
+    n2 = taps[0]
+    time.sleep(1)
+    s = Shot("72-pens")
+    got = [ink(s, y) for y in (500, 560, 620, 680, 740)]
+    check("another pen and back: 2 taps, or none but holding it", n1 - n0 == 2 and n2 == n1 and got == ["white", "blue", "white", "blue", "white"], ", ".join(got))
+    got = [ink(s, y) for y in (860, 980)]
+    check("a highlight and back to the pen: only holding", n2 == n1 and got == ["yellow", "white"], ", ".join(got))
+
+    n0 = taps[0]
+    tap(412, 46)
+    time.sleep(1)
+    line(500)
+    time.sleep(0.8)
+    s2 = Shot("73-new-notebook")
+    check("a new notebook, written in: 1 tap", taps[0] - n0 == 1 and ink(s2, 500) == "white" and s2.changed(s, *LEFT_PAGE) > 100)
+    n0 = taps[0]
+    tap(140, 46)
+    time.sleep(1)
+    check("the other open notebook, where it was left: 1 tap", taps[0] - n0 == 1 and Shot("74-other-notebook").changed(s, *LEFT_PAGE) < 10)
     time.sleep(3)
-    s = Shot("00-start")
+    n0 = taps[0]
+    restart()
+    line(1100)
+    time.sleep(0.8)
+    s2 = Shot("75-opened-and-written")
+    check("the app opened and written on: no taps, the tour doesn't come back", taps[0] == n0 and ink(s2, 1100) == "white" and s2.changed(s, 330, 300, 1270, 1000) < 10)
+
+
+def layout():
+    """What is around the page: the pen case, the page numbers, the tabs."""
+    fresh_start("50-start")
+    pid = sh(f"pidof {PKG}").strip()
+    tap(*NEW_PAGE)
+    time.sleep(3.5)  # the message goes
+    s = Shot("51-blank-page")
+    card = (170, 200, 800, 520)
+
+    # The picked pen again: its card. A stroke with the card open closes it and is drawn.
+    stylus_tap(*TOOLS["pen"])
+    time.sleep(0.6)
+    s2 = Shot("52-pen-card")
+    check("a tap on the picked pen opens its settings", s2.changed(s, *card) > 300)
+    line = [(x, 1000) for x in range(1500, 2301, 50)]
+    band = (1500, 980, 2300, 1021)
+    stylus_path(line)
+    time.sleep(0.8)
+    s2 = Shot("53-line-with-card")
+    drawn = s2.count_bright(*band, step=2)
+    check("a stroke with the settings open is drawn, and closes them", drawn > 100 and s2.changed(s, *card) < 10, f"{drawn} bright samples")
+
+    # A colour chosen in a slot's settings stays in that slot.
+    barrel = (10, TOOLS["blue"][1])
+    blue = s2.rgb(*barrel)
+    stylus_tap(*TOOLS["blue"])
+    time.sleep(0.4)
+    stylus_tap(*TOOLS["blue"])
+    time.sleep(0.6)
+    stylus_tap(486, 526)  # green
+    time.sleep(0.4)
+    stylus_tap(*TOOLS["pen"])
+    time.sleep(0.6)
+    s = Shot("54-green-slot")
+    green = s.rgb(*barrel)
+    check("a colour chosen for a slot stays in it", blue[2] > blue[1] and green[1] > green[2] and picked_tool(s) == "pen", f"{blue} -> {green}")
+
+    if sh("id -u").strip() == "0":
+        raw = Raw()
+        # The highlighter held with a finger while the pen writes: in use only meanwhile.
+        for y, first, how in [(700, False, "the pen lifts first"), (850, True, "the finger lifts first")]:
+            raw.hold_and_pen(TOOLS["highlighter"], [(x, y) for x in range(1500, 2301, 50)], finger_first=first)
+            time.sleep(0.8)
+            s = Shot(f"55-held-highlighter-{y}")
+            r, g, b = s.rgb(1900, y)
+            check(f"a held highlighter highlights, then the pen is back ({how})", r > 60 and g > 50 and b < r - 30 and picked_tool(s) == "pen", f"ink {(r, g, b)}, picked: {picked_tool(s)}")
+        # The writing hand on the page numbers: nothing happens.
+        before = Shot("56-before-hand")
+        raw.hold_and_pen(page_number(2), [(x, 1150) for x in range(1500, 2301, 50)])
+        time.sleep(1)
+        s = Shot("57-hand-on-numbers")
+        check("a hand on the page numbers while writing turns no page", s.changed(before, *LEFT_PAGE) < 10 and s.count_bright(1500, 1130, 2300, 1171, step=2) > 100)
+        # The pen's side button: a tap on the ink leaves it, and brings the pens to the hand.
+        s2 = Shot("57a-before-quick-menu")
+        raw.pen([(1700, 1150), (1706, 1152)], button=True)
+        time.sleep(0.8)
+        s = Shot("57b-quick-menu")
+        ink = s.count_bright(1500, 1140, 2300, 1161, step=2)
+        check("a tap with the pen's side button opens the quick menu and erases nothing", s.changed(s2, 1480, 860, 1920, 1110) > 300 and ink > 100, f"{ink} bright samples of ink")
+        stylus_tap(1700, 898)
+        time.sleep(0.6)
+        s = Shot("57c-picked-blue")
+        check("a pen picked in the quick menu is in hand", picked_tool(s) == "blue" and s.changed(s2, 1480, 860, 1920, 1110) < 10, f"picked: {picked_tool(s)}")
+        stylus_tap(*TOOLS["pen"])
+        time.sleep(0.6)
+        # Ink already written changes colour from the menu of its selection.
+        tap(1900, 1150)
+        time.sleep(0.8)
+        s = Shot("57d-line-selected")
+        items = menu_items(s2, s, 1300, 1000, 2500, 1130)
+        check("a selected line has six things to do", len(items) == 6, f"{len(items)} items")
+        if len(items) == 6:
+            tap(*items[3])
+            time.sleep(0.6)
+            Shot("57e-colours")
+            tap(1900 + 134, items[3][1] - 18)
+            time.sleep(0.6)
+            keys("KEYCODE_ESCAPE")
+            r, g, b = Shot("57f-red-line").rgb(1600, 1150)
+            check("a colour from its menu recolours it", r > 180 and g < 120 and b < 120, f"{(r, g, b)}")
+            keys("KEYCODE_CTRL_LEFT", "KEYCODE_Z")
+            r, g, b = Shot("57g-undone").rgb(1600, 1150)
+            check("and it is one step to undo", min(r, g, b) > 180, f"{(r, g, b)}")
+    else:
+        print("SKIP holding a pen of the case, the side button, and the hand on the page numbers (need `adb root`)")
+
+    # The page numbers: another one goes there, the one in view opens its menu.
+    s = Shot("58-page-1")
+    tap(*page_number(2))
+    time.sleep(1.2)
+    away = Shot("59-page-3").changed(s, *LEFT_PAGE)
+    tap(*page_number(0))
+    time.sleep(1.2)
+    s2 = Shot("60-page-1-again")
+    check("a tap on a page number goes to that page", away > 300 and s2.changed(s, *LEFT_PAGE) < 10, f"{away} changed samples")
+    menu = (1960, 110, 2440, 800)
+    tap(*page_number(0))
+    time.sleep(0.6)
+    opened = Shot("61-page-menu").changed(s2, *menu)
+    keys("KEYCODE_ESCAPE")
+    closed = Shot("62-page-menu-closed").changed(s2, *menu)
+    check("a tap on the page in view opens its menu, Escape closes it", opened > 300 and closed < 10, f"{opened}, then {closed} changed samples")
+    sh("input touchscreen swipe {0} {1} {0} {1} 800".format(*page_number(1)))
+    time.sleep(0.8)
+    s3 = Shot("63-all-pages")
+    all_pages = s3.changed(s2, *LEFT_PAGE)
+    keys("KEYCODE_BACK")
+    back = Shot("64-back").changed(s2, *LEFT_PAGE)
+    check("holding a page number shows all the pages, Back closes them", all_pages > 300 and back < 10 and sh(f"pidof {PKG}").strip() == pid, f"{all_pages}, then {back} changed samples")
+
+    # The tabs: + is a new notebook at once; each keeps its own ink and its own undo.
+    first = Shot("65-first-notebook")
+    tap(412, 46)
+    time.sleep(1)
+    s = Shot("66-new-notebook")
+    check("+ by the tabs opens a new, ruled notebook", s.count_bright(*LEFT_PAGE) < 30 and s.changed(first, *LEFT_PAGE) > 300)
+    stylus_path([(x, 1000) for x in range(400, 1201, 50)])
+    time.sleep(0.8)
+    second = Shot("67-written")
+    check("and it can be written in straight away", second.count_bright(400, 980, 1200, 1021, step=2) > 100)
+    tap(140, 46)
+    time.sleep(1)
+    s = Shot("68-first-tab")
+    check("the first tab goes back to the first notebook", s.changed(first, *LEFT_PAGE) < 10)
+    keys("KEYCODE_CTRL_LEFT", "KEYCODE_Z")
+    s2 = Shot("69-undo-in-first")
+    undone = s2.changed(s, *RIGHT_PAGE)
+    keys("KEYCODE_CTRL_LEFT", "KEYCODE_TAB")
+    s = Shot("70-ctrl-tab")
+    check("Undo in one notebook leaves the other alone", undone > 20 and s.changed(second, *LEFT_PAGE) < 10, f"{undone} samples undone there")
+    no_crash(pid)
+
+
+def shelf():
+    """The notebooks as covers, the folders as index tabs."""
+    fresh_start("80-start")
+    pid = sh(f"pidof {PKG}").strip()
+    # The places of the first four cards in a row, and the index tabs.
+    card = lambda k: (536 + 364 * k, 460)
+    folder_all, school = (140, 258), (140, 355)
+    top_row = (380, 240, 1800, 670)
+    covers = lambda s: [k for k in range(1, 4) if max(abs(a - b) for a, b in zip(s.rgb(card(k)[0] - 150, 560), s.rgb(2300, 1300))) > 12]
+
+    page = Shot("81-page")
+    tap(56, 46)
+    time.sleep(1)
+    shelf0 = Shot("82-shelf")
+    tap(170, 46)
+    time.sleep(1.2)
+    s = Shot("83-back")
+    check("the shelf and back are two taps, and the page is where it was", shelf0.changed(page, *LEFT_PAGE) > 300 and s.changed(page, *LEFT_PAGE) < 10)
+
+    tap(412, 46)  # a third notebook
+    time.sleep(0.8)
+    tap(2500, 46)  # the search button
+    time.sleep(1)
+    before = Shot("84-search")
+    sh("input text sket")
+    time.sleep(1.2)
+    s = Shot("85-found")
+    check("typing part of a name leaves its cover", covers(before) == [1, 2, 3] and s.changed(before, *top_row) > 300, f"covers before: {covers(before)}")
+    for _ in range(3):  # the first one closes Android's keyboard
+        keys("KEYCODE_ESCAPE")
+        time.sleep(0.4)
+    time.sleep(0.6)
+    s = Shot("86-escaped")
+    check("Escape empties the search, then goes back to the notebook", s.count_bright(*LEFT_PAGE) < 30 and s.changed(before, *LEFT_PAGE) > 300)
+    tap(56, 46)
+    time.sleep(1)
+    s = Shot("87-shelf")
+    x, y = card(2)
+    tap(x + 118, 620)
+    time.sleep(0.7)
+    s2 = Shot("88-cover-menu")
+    check("the three dots on a cover open its menu", s2.changed(s, x + 130, 680, x + 630, 1100) > 300)
+    keys("KEYCODE_ESCAPE")
+
+    # A finger that slides scrolls; held first, it carries the cover to a folder.
+    x, y = card(3)
+    way = [(x + (school[0] - x) * k // 8, y + (school[1] - y) * k // 8) for k in range(1, 9)]
+    moves = "; ".join(f"input touchscreen motionevent MOVE {a} {b}" for a, b in way)
+    sh(f"input touchscreen motionevent DOWN {x} {y}; sleep 0.8; {moves}")
+    time.sleep(0.5)
+    s = Shot("89-carried")
+    sh(f"input touchscreen motionevent UP {school[0]} {school[1]}")
+    time.sleep(3.5)  # the message goes
+    red = [s.rgb(cx, school[1]) for cx in (277, 279, 281, 283)]
+    tap(*school)
+    time.sleep(0.8)
+    s = Shot("90-in-folder")
+    check("a cover held and carried onto a folder goes in it", covers(s) == [1] and any(r > 150 and r > b + 40 for r, _, b in red), f"covers there: {covers(s)}, tab outline: {red}")
+
+    # Several at once.
+    tap(*folder_all)
+    time.sleep(0.6)
+    tap(2293, 160)  # Select
+    time.sleep(0.6)
+    tap(*card(0))  # no "New notebook" card now: the covers start here
+    tap(*card(2))
+    time.sleep(0.6)
+    Shot("91-selected")
+    tap(1088, 160)  # Delete
+    time.sleep(0.8)
+    Shot("92-sure")
+    tap(1200, 824)  # Delete
+    time.sleep(1)
+    s = Shot("93-deleted")
+    check("two notebooks selected and deleted: one is left", covers(s) == [1], f"covers left: {covers(s)}")
+    no_crash(pid)
+
+
+def writing():
+    """The page: ink, selection, typing, erasing."""
+    s = fresh_start("00-start")
     if (s.w, s.h) != (2560, 1600):
         sys.exit(f"Screen is {s.w}x{s.h}: use the PenNotes_Tablet emulator in landscape.")
     pid = sh(f"pidof {PKG}").strip()
-    keys("KEYCODE_ESCAPE")  # closes the welcome tour
     check("the welcome tour closes with Escape", Shot("01-tour-closed").changed(s, 900, 500, 1700, 1100) > 50)
 
     # One stylus tap picks a tool (it used to take several).
     for tool in ["highlighter", "eraser", "lasso", "pen"]:
-        stylus_tap(TOOLS[tool], TOOL_Y)
+        stylus_tap(*TOOLS[tool])
         time.sleep(0.5)
         got = picked_tool(Shot(f"02-tool-{tool}"))
         check(f"one stylus tap picks the {tool}", got == tool, f"picked: {got}")
     # A pen tap that slides a little is still a tap (some pens, TCL's T-Pen say, touch the
     # screen a moment before the tip lands): 24 px = 12 pt, past egui's own 6.
     for tool in ["eraser", "pen"]:
-        x = TOOLS[tool]
-        sh(f"input stylus swipe {x - 12} {TOOL_Y - 3} {x + 12} {TOOL_Y + 3} 150")
+        x, y = TOOLS[tool]
+        sh(f"input stylus swipe {x - 12} {y - 3} {x + 12} {y + 3} 150")
         time.sleep(0.5)
         got = picked_tool(Shot(f"02-slide-{tool}"))
         check(f"a stylus tap that slides 12 pt picks the {tool}", got == tool, f"picked: {got}")
@@ -285,17 +632,17 @@ def main():
     s2 = Shot("05-selected")
     check("a finger tap selects the shape (handles, no lasso)", before == (False, False) and s2.bright(cx + 7, cy) and s2.bright(cx - 7, cy))
     items = menu_items(s, s2, 1400, top - 160, 2500, top)
-    check("the edit menu shows above it", len(items) == 5, f"{len(items)} items")
+    check("the edit menu shows above it", len(items) == 6, f"{len(items)} items")
 
     # Dragging that handle makes only this shape wider; Ctrl+Z puts it back.
     sh(f"input touchscreen swipe {cx} {cy} {cx + 180} {cy} 700")
     time.sleep(0.6)
     tap(1980, 1300)  # an empty spot: deselects
     time.sleep(0.8)
-    _, _, right2, _ = rect_edges(Shot("06-wider"), 1620, 420, 2480, 920)
+    _, _, right2, _ = rect_edges(Shot("06-wider"), 1620, 420, 2400, 920)
     check("dragging a handle with a finger reshapes it", abs(right2 - right - 180) <= 20, f"right edge {right} -> {right2}")
     keys("KEYCODE_CTRL_LEFT", "KEYCODE_Z")
-    _, _, right3, _ = rect_edges(Shot("07-undone"), 1620, 420, 2480, 920)
+    _, _, right3, _ = rect_edges(Shot("07-undone"), 1620, 420, 2400, 920)
     check("Ctrl+Z undoes it", abs(right3 - right) <= 4, f"right edge {right3}")
 
     # A shaky line, held, turns straight.
@@ -308,7 +655,7 @@ def main():
     line_right = max(ends) if ends else 2100
 
     # The lasso around only the left end of the line takes all of it.
-    stylus_tap(TOOLS["lasso"], TOOL_Y)
+    stylus_tap(*TOOLS["lasso"])
     time.sleep(0.4)
     loop = [(round(1680 + 70 * math.cos(a / 24 * 2 * math.pi)), round(1050 + 70 * math.sin(a / 24 * 2 * math.pi))) for a in range(25)]
     stylus_path(loop)
@@ -319,12 +666,12 @@ def main():
     items = menu_items(s, s2, 1400, 850, 2500, 1045)
 
     # Copy from the touch menu, then touch and hold an empty spot: Paste puts it there.
-    if len(items) == 5:
-        tap(*items[1])  # Cut | Copy | Duplicate | Delete | Save as symbol
+    if len(items) == 6:
+        tap(*items[1])  # Cut | Copy | Duplicate | Colour | Save as symbol | Delete
         time.sleep(0.6)
     keys("KEYCODE_ESCAPE")
     s = Shot("10-copied")
-    sh("input touchscreen swipe 2200 1300 2200 1300 900")
+    sh("input touchscreen swipe 2100 1300 2100 1300 900")
     time.sleep(0.8)
     s2 = Shot("11-paste-menu")
     items2 = menu_items(s, s2, 1700, 1100, 2500, 1300)
@@ -333,8 +680,8 @@ def main():
         tap(*items2[0])
         time.sleep(0.6)
     keys("KEYCODE_ESCAPE")
-    pasted = Shot("12-pasted").count_bright(1980, 1285, 2420, 1316, step=2)
-    check("Copy and Paste by touch put the line where the page was held", len(items) == 5 and pasted > 30, f"{pasted} bright samples")
+    pasted = Shot("12-pasted").count_bright(1880, 1285, 2320, 1316, step=2)
+    check("Copy and Paste by touch put the line where the page was held", len(items) == 6 and pasted > 30, f"{pasted} bright samples")
 
     # Keyboard: Ctrl+C / Ctrl+V on the right page paste there (not on the left page), Ctrl+Z.
     tap(1850, 1050)
@@ -363,11 +710,13 @@ def main():
     check("Ctrl+Z brings it all back", Shot("18-restored").changed(s, *LEFT_PAGE) < 10)
 
     # Typing: a text box, keys from a hardware keyboard, and the on-screen Delete key held down.
-    stylus_tap(TOOLS["text"], TOOL_Y)
+    stylus_tap(*TOOLS["more"])
+    time.sleep(0.5)
+    stylus_tap(*TEXT_ROW)
     time.sleep(0.5)
     stylus_tap(1600, 1420)
     time.sleep(2)
-    area = (1470, 230, 2500, 750)
+    area = (1450, 230, 2400, 750)
     t0 = Shot("19-text-box")
     sh("input text abcdefghijklmnopqrstuvwxyz")
     time.sleep(1)
@@ -399,7 +748,7 @@ def main():
     # Two fingers tapping undo, three redo; the pen with its side button held erases.
     if sh("id -u").strip() == "0":
         raw = Raw()
-        stylus_tap(TOOLS["pen"], TOOL_Y)
+        stylus_tap(*TOOLS["pen"])
         time.sleep(0.8)
         area = (1550, 1270, 2350, 1335)
         line = [(x, 1300) for x in range(1600, 2301, 50)]
@@ -457,7 +806,7 @@ def main():
 
     # Scribble to erase, on the strip of the right page above the rectangle: a word scribbled
     # out goes, all of it; an "mm" written across a line and a zig-zag spring along its line stay.
-    stylus_tap(TOOLS["pen"], TOOL_Y)
+    stylus_tap(*TOOLS["pen"])
     time.sleep(0.5)
     word = (1500, 380, 1700, 470)
     stylus_path(arches(1530, 440, 24, 5))
@@ -479,11 +828,11 @@ def main():
     time.sleep(2)
     kept = Shot("35-mm-kept").changed(s, *m_box, step=2)
     check("an mm written across a line stays", s.count_bright(*m_box, step=2) > 60 and kept < 5, f"{kept} samples changed")
-    stylus_path([(2060, 420), (2470, 420)])
-    spring = [(2080, 420)] + [(2100 + 40 * k, 420 + (-24 if k % 2 == 0 else 24)) for k in range(9)] + [(2440, 420)]
+    stylus_path([(2030, 420), (2390, 420)])
+    spring = [(2045, 420)] + [(2060 + 40 * k, 420 + (-24 if k % 2 == 0 else 24)) for k in range(8)] + [(2370, 420)]
     stylus_path(spring)
     time.sleep(0.3)
-    sp_box = (2050, 380, 2490, 460)
+    sp_box = (2020, 380, 2400, 460)
     s = Shot("36-spring")
     time.sleep(2)
     kept = Shot("37-spring-kept").changed(s, *sp_box, step=2)
@@ -495,13 +844,20 @@ def main():
     nums = [float(v) for v in out if v.replace(".", "", 1).isdigit()]
     cpu = nums[-1] if nums else -1.0  # the second sample
     check("idle CPU under 5%", 0 <= cpu < 5, f"{cpu}%")
-    log = adb("logcat", "-d").decode(errors="replace")
-    crashed = [l for l in log.splitlines() if "panicked" in l or ("FATAL" in l and PKG in l)]
-    check("no crash, same process all along", not crashed and sh(f"pidof {PKG}").strip() == pid, crashed[0] if crashed else "")
+    no_crash(pid)
 
-    failed = [n for n, ok in results if not ok]
-    print(f"\n{len(results) - len(failed)}/{len(results)} passed. Screenshots: {OUT}")
-    sys.exit(1 if failed else 0)
+    # Closed and opened again: the same notebook at the same place, with the same tool.
+    stylus_tap(*TOOLS["highlighter"])
+    sh("input touchscreen swipe 1000 1000 1000 700 300")
+    time.sleep(3)
+    s = Shot("38-before-closing")
+    again = restart().changed(s, 0, 60, 2560, 1540, step=8)
+    check("the app opens again where it was left", again < 60, f"{again} samples differ")
+    if sh("id -u").strip() == "0":
+        # What the device remembers is damaged: the notebooks open all the same.
+        sh(f"am force-stop {PKG}; for f in $(find /data/data/{PKG} -name desk.json); do echo '{{oops' > $f; done")
+        s = restart()
+        check("a damaged desk.json: the notebook opens, with the usual pen", picked_tool(s) == "pen" and s.count_bright(*LEFT_PAGE) > 100, f"picked: {picked_tool(s)}")
 
 
 if __name__ == "__main__":

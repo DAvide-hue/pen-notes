@@ -1,8 +1,13 @@
 //! Pen Notes: handwritten notebooks for Mac (and Android, from the same code).
 
 #[cfg(target_os = "android")]
+pub mod android_bars;
+#[cfg(target_os = "android")]
 pub mod android_clipboard;
 pub mod app;
+pub mod desk;
+pub mod hold;
+pub mod resting;
 pub mod diagram;
 pub mod expr;
 pub mod ink;
@@ -65,7 +70,7 @@ pub fn run_desktop(screenshot: Option<PathBuf>) -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Pen Notes")
             .with_inner_size(size)
-            .with_min_inner_size([640.0, 480.0])
+            .with_min_inner_size([360.0, 480.0])
             .with_drag_and_drop(true)
             .with_icon(window_icon())
             .with_app_id("pen-notes"),

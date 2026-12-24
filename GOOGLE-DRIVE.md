@@ -2,7 +2,8 @@
 
 ## Connecting a device
 
-1. Press **Sync with Google Drive** at the bottom of the home screen. (It's also in the ••• menu.)
+1. Press **Sync with Google Drive** on the shelf (the books at the top left), under the folders. (It's also in
+   Settings.)
 2. Google's page opens in the browser. Choose your Google account and allow access.
 3. Pen Notes connects by itself. On a computer it comes back to the front; on Android, switch back
    to the app.
