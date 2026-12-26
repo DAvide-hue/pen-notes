@@ -3,7 +3,7 @@
 Handwritten notebooks for Android tablets, the Mac, Linux and Windows, free and open source: no
 account, no subscription, no ads, no tracking.
 
-![Pen Notes](fastlane/metadata/android/en-US/videos/WhatsApp%20Video%202026-12-17%20at%2009.58.25.mp4)
+![Two pages of handwritten physics notes in Pen Notes, with the pen case on the left, notebook tabs at the top and page numbers on the right](fastlane/metadata/android/en-US/images/phoneScreenshots/1.png)
 
 ## What it does
 
