@@ -331,6 +331,7 @@ pub struct PenNotesApp {
     /// The notebook (its id) getting another name.
     renaming: Option<(String, String)>,
     renaming_folder: Option<(String, String)>,
+    updates: crate::updates::Updates,
     sync: Option<crate::sync::Sync>,
     sync_dialog: bool,
     sync_key_edit: (String, String),
@@ -505,6 +506,7 @@ impl PenNotesApp {
             confirm: None,
             renaming: None,
             renaming_folder: None,
+            updates: Default::default(),
             sync: None,
             sync_dialog: false,
             sync_key_edit: (String::new(), String::new()),
@@ -812,6 +814,10 @@ impl PenNotesApp {
         }
         if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_NOTICE").is_ok() {
             app.notice = Some(unreadable_notice(Path::new("/home/someone/.local/share/Pen Notes/library-unreadable.json")));
+        }
+        // Screenshot test: a newer version is out.
+        if let Some(v) = std::env::var("PEN_NOTES_TEST_UPDATE").ok().filter(|_| app.screenshot.is_some()) {
+            app.desk.latest_version = v;
         }
         if let Some(what) = std::env::var("PEN_NOTES_TEST_SHELF").ok().filter(|_| app.screenshot.is_some()) {
             app.test_shelf(&what);
@@ -3637,6 +3643,39 @@ impl PenNotesApp {
         self.last_change = now - 2.0;
     }
 
+    /// Once a day, whether there is a newer version; said once, then it stays in Settings.
+    fn updates_tick(&mut self, ctx: &egui::Context, now: f64) {
+        let answer = self.updates.take();
+        if !self.desk.check_updates {
+            return;
+        }
+        let time = now_ms();
+        match answer {
+            Some(Some(version)) => self.desk.latest_version = version,
+            Some(None) => self.desk.updates_checked = time - crate::updates::EVERY + crate::updates::RETRY,
+            None => {}
+        }
+        // Not before the tour is over (the first time the app opens), and never in the tests.
+        if self.store.is_some() && self.lib.guide_done && crate::updates::is_due(self.desk.updates_checked, time) {
+            self.desk.updates_checked = time;
+            let ctx = ctx.clone();
+            self.updates.start(move || ctx.request_repaint());
+        }
+        let Some(version) = self.new_version().map(str::to_owned) else { return };
+        // Not in the middle of a stroke, nor over another message.
+        if self.desk.told_version != version && self.toast.is_none() && self.active.is_none() {
+            self.show_toast_for(format!("Pen Notes {version} is out: get it from Settings"), now, 6.0);
+            self.desk.told_version = version;
+            ctx.request_repaint();
+        }
+    }
+
+    /// A version newer than this one, if GitHub told of it.
+    fn new_version(&self) -> Option<&str> {
+        let v = self.desk.latest_version.as_str();
+        (self.desk.check_updates && crate::updates::is_newer(v, crate::updates::THIS)).then_some(v)
+    }
+
     fn sync_tick(&mut self, ctx: &egui::Context, now: f64) {
         let Some(sync) = &mut self.sync else { return };
         let taken = sync.take();
@@ -4704,6 +4743,7 @@ impl eframe::App for PenNotesApp {
         self.watch_screen_change(now);
         self.free_unused_textures();
         self.sync_tick(&ctx, now);
+        self.updates_tick(&ctx, now);
         // Leaving the app (another app, the home screen, the screen turned off): save at once. On
         // Android the app may be closed while in the background without another frame.
         let away = ctx.input(|i| i.viewport().focused == Some(false));

@@ -140,9 +140,17 @@ The icons (Mac, Android, Linux, Windows and the store) are drawn by `examples/ma
 
 ## Privacy
 
-Notes stay on your device. Nothing is sent anywhere unless you turn on Google Drive sync, which only
-sees the "Pen Notes" folder it makes in your own Drive. The Android app asks for internet (for that
-sync) and for access to your files (to import PDFs and other notes).
+Notes stay on your device, unless you turn on Google Drive sync, which only sees the "Pen Notes"
+folder it makes in your own Drive. Once a day the app asks GitHub for the number of the latest
+version, to tell you when there is a new one; the request says nothing about you or your notes, and
+Settings switches it off. The Android app asks for internet (for these two things) and for access to
+your files (to import PDFs and other notes).
+
+## Tell me what you think
+
+Which tablet do you use it on, what works, what doesn't? "Tell me what you think…" in Settings, or
+[this page](https://github.com/DAvide-hue/pen-notes/issues/new?template=feedback.yml): a few words
+are enough, in English or Italian.
 
 ## License
 

@@ -34,6 +34,7 @@ pub mod android_keyboard;
 pub mod android_eink;
 pub mod keyboard;
 pub mod sync;
+pub mod updates;
 pub mod sheet;
 
 use std::path::PathBuf;

@@ -8,6 +8,13 @@ impl PenNotesApp {
         setup_style(ctx, self.lib.dark_mode);
     }
 
+    /// Opens a web page, or says that it couldn't.
+    fn open_page(&mut self, url: &str, now: f64) {
+        if !crate::pdf::open_link(url) {
+            self.show_toast_for(format!("The browser didn't open: go to {url}"), now, 6.0);
+        }
+    }
+
     /// Settings for the whole app (every notebook): from the shelf, or from the menu of a
     /// notebook's tab.
     pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
@@ -86,6 +93,17 @@ impl PenNotesApp {
                 if tick(ui, &mut self.lib.tidy_on_turn, "Tidy pages when turning").on_hover_text("A page you wrote on is tidied when you go to another page").changed() {
                     self.touch_local(now);
                 }
+                head(ui, "New versions");
+                if tick(ui, &mut self.desk.check_updates, "Tell me when there's a new version").changed() {
+                    // Switched on again: look at once.
+                    self.desk.updates_checked = 0;
+                }
+                ui.small("Asks GitHub once a day. Nothing about you\nor your notes is sent.");
+                if let Some(version) = self.new_version().map(str::to_owned) {
+                    if ui.button(format!("Get Pen Notes {version}")).clicked() {
+                        self.open_page(crate::updates::PAGE, now);
+                    }
+                }
                 ui.add_space(10.0);
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
@@ -97,7 +115,11 @@ impl PenNotesApp {
                         keep = false;
                         self.open_guide(now);
                     }
+                    if ui.button("Tell me what you think\u{2026}").on_hover_text("Opens a page on GitHub, where everyone can read what you write").clicked() {
+                        self.open_page(&crate::updates::feedback_page(), now);
+                    }
                 });
+                ui.small(format!("Pen Notes {}", crate::updates::THIS));
             });
             ui.add_space(8.0);
             ui.vertical_centered(|ui| {

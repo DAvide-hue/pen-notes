@@ -84,6 +84,13 @@ pub struct Desk {
     pub fresh: HashMap<String, String>,
     /// How many times the tour changed for people who had already seen it (0: the old one).
     pub tour_seen: u8,
+    /// Once a day, ask GitHub whether there is a newer version.
+    pub check_updates: bool,
+    /// When that was last done (milliseconds; 0: never).
+    pub updates_checked: i64,
+    /// The latest version GitHub told of, and the one the person was told about.
+    pub latest_version: String,
+    pub told_version: String,
 }
 
 impl Default for Desk {
@@ -109,6 +116,10 @@ impl Default for Desk {
             margin: true,
             fresh: HashMap::new(),
             tour_seen: 0,
+            check_updates: true,
+            updates_checked: 0,
+            latest_version: String::new(),
+            told_version: String::new(),
         }
     }
 }

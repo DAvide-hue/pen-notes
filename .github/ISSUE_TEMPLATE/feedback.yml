@@ -1,0 +1,35 @@
+name: What do you think of Pen Notes?
+description: What works, what doesn't, what's missing. A few words are enough.
+title: "Feedback: "
+body:
+  - type: markdown
+    attributes:
+      value: Everyone can read what you write here. Italian and English are both fine.
+  - type: input
+    id: device
+    attributes:
+      label: Tablet, phone or computer
+      placeholder: "for example: TCL NXTPAPER 14, Boox Note Air, MacBook Air"
+  - type: input
+    id: pen
+    attributes:
+      label: Pen
+      placeholder: "for example: the tablet's own pen, a rubber-tipped stylus, my finger"
+  - type: textarea
+    id: good
+    attributes:
+      label: What do you use it for, and what do you like?
+  - type: textarea
+    id: bad
+    attributes:
+      label: What doesn't work, or is missing?
+  - type: input
+    id: version
+    attributes:
+      label: Version of Pen Notes
+      description: At the bottom of Settings.
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Android, Mac, Linux or Windows

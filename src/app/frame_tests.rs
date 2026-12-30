@@ -450,3 +450,71 @@ fn a_notice_stays_until_it_is_closed() {
     r.frame(vec![]);
     assert!(r.app.notice.is_none());
 }
+
+// ---------------------------------------------------------------- new versions
+
+/// The message on the screen, if any.
+fn told(r: &Rig) -> Option<&str> {
+    r.app.toast.as_ref().map(|(text, _)| text.as_str())
+}
+
+#[test]
+fn a_new_version_is_told_once_and_stays_in_settings() {
+    let mut r = Rig::tablet();
+    r.app.updates = crate::updates::Updates::answered(Some("999.0.0"));
+    r.frame(vec![]);
+    assert!(told(&r).is_some_and(|t| t.contains("999.0.0")));
+    r.wait(10.0);
+    assert_eq!(told(&r), None);
+    // The next day, the same answer.
+    r.app.updates = crate::updates::Updates::answered(Some("999.0.0"));
+    r.wait(1.0);
+    assert_eq!(told(&r), None);
+    assert_eq!(r.app.new_version(), Some("999.0.0"));
+}
+
+#[test]
+fn a_new_version_waits_for_the_pen_to_lift() {
+    let mut r = Rig::tablet();
+    r.frame(vec![touch(PEN, TouchPhase::Start, pos2(500.0, 400.0))]);
+    r.frame(vec![touch(PEN, TouchPhase::Move, pos2(560.0, 430.0))]);
+    assert!(r.app.active.is_some());
+    r.app.updates = crate::updates::Updates::answered(Some("999.0.0"));
+    r.frame(vec![touch(PEN, TouchPhase::Move, pos2(600.0, 440.0))]);
+    assert_eq!(told(&r), None);
+    r.frame(vec![touch(PEN, TouchPhase::End, pos2(600.0, 440.0))]);
+    r.wait(1.0);
+    assert!(told(&r).is_some_and(|t| t.contains("999.0.0")));
+}
+
+#[test]
+fn this_version_and_older_ones_are_not_news() {
+    for v in [crate::updates::THIS, "0.9.0"] {
+        let mut r = Rig::computer();
+        r.app.updates = crate::updates::Updates::answered(Some(v));
+        r.wait(1.0);
+        assert_eq!((told(&r), r.app.new_version()), (None, None), "{v}");
+    }
+}
+
+#[test]
+fn switched_off_nothing_is_told_of_new_versions() {
+    let mut r = Rig::computer();
+    r.app.desk.check_updates = false;
+    r.app.updates = crate::updates::Updates::answered(Some("999.0.0"));
+    r.wait(1.0);
+    assert_eq!((told(&r), r.app.new_version()), (None, None));
+    assert_eq!(r.app.desk.latest_version, "", "an answer on its way is thrown away");
+}
+
+#[test]
+fn with_no_connection_it_tries_again_in_an_hour() {
+    let mut r = Rig::computer();
+    let before = now_ms();
+    r.app.updates = crate::updates::Updates::answered(None);
+    r.frame(vec![]);
+    let checked = r.app.desk.updates_checked;
+    assert!(!crate::updates::is_due(checked, before + crate::updates::RETRY - 1));
+    assert!(crate::updates::is_due(checked, now_ms() + crate::updates::RETRY));
+    assert_eq!(told(&r), None);
+}
