@@ -11,9 +11,9 @@ account, no subscription, no ads, no tracking.
 [Linux](https://github.com/DAvide-hue/pen-notes/releases/latest/download/pen-notes-linux-x86_64.tar.gz)
 (how to open it the first time: [Install](#install))
 
-[![Cartoon: a pencil writes "Pen Notes" all crooked, jumps, and the letters hop back onto the line; a rubber cleans up a scribble](docs/cartoon.webp)](docs/cartoon.mp4)
+[![Cartoon: a pencil writes "Pen Notes" all crooked, jumps, and the letters hop back onto the line; a rubber cleans up a scribble](docs/cartoon.webp)](https://davide-hue.github.io/pen-notes/cartoon.mp4)
 
-*Pen Notes in 20 seconds. [Watch it with sound](docs/cartoon.mp4).*
+*Pen Notes in 20 seconds. [Watch it with sound](https://davide-hue.github.io/pen-notes/cartoon.mp4).*
 
 **Straighten crooked handwriting in one tap.** "Tidy this page" levels your own writing and puts it
 on the rules, formulas included; Undo puts it back.
