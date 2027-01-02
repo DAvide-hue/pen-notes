@@ -88,6 +88,7 @@ impl PenNotesApp {
         let pic = Picture { id: new_id(), x, y, w, h, diagram: None, text: Some(Box::new(card)), table: None };
         self.nb_mut().pages[page].pictures.push(pic);
         let idx = self.nb().pages[page].pictures.len() - 1;
+        self.text_to_rule(page, idx, f32::INFINITY);
         self.selection = None;
         self.text_editor = Some(TextEditor { page, pic: idx, text: String::new(), size, before, is_new: true, focus: true, reveal: true });
     }
@@ -99,13 +100,27 @@ impl PenNotesApp {
         }
         let (x, w) = (56.0, PAGE_W - 112.0);
         let mut y: f32 = 56.0;
+        // (On its way to the nearest rule it may go up by half the space between them.)
+        let room = if self.nb().pattern == Pattern::Blank { 12.0 } else { 12.0 + crate::model::LINE_SPACING / 2.0 };
         for p in &self.nb().pages[page].pictures {
             if p.x < x + w && p.x + p.w > x && p.y < 300.0 {
-                y = y.max(p.y + p.h + 12.0);
+                y = y.max(p.y + p.h + room);
             }
         }
         self.switch_to(Tool::Text);
         self.new_text_at(page, pos2(x, y.min(PAGE_H - 80.0) + self.text_size * 0.7));
+    }
+
+    /// Moves a box of typed text up or down so that its first line sits on the nearest rule, if
+    /// that is no further than `reach` (page points).
+    pub(super) fn text_to_rule(&mut self, page: usize, pic: usize, reach: f32) {
+        let pattern = self.nb().pattern;
+        let Some(pg) = self.nb_mut().pages.get_mut(page).filter(|p| p.background.is_none() && p.template.is_none()) else { return };
+        let Some(p) = pg.pictures.get_mut(pic) else { return };
+        let Some(base) = crate::tidy::text_base(p) else { return };
+        if let Some(rule) = crate::tidy::rule_near(base, pattern).filter(|r| (r - base).abs() <= reach) {
+            p.y += rule - base;
+        }
     }
 
     /// The page's box gets the text typed so far (its height follows it).
@@ -128,6 +143,11 @@ impl PenNotesApp {
             return;
         }
         self.apply_text(&ed);
+        // A new box, or one that was on a rule: its first line may have become a heading.
+        let on_rule = |p: &Picture, pattern| crate::tidy::text_base(p).is_some_and(|b| crate::tidy::rule_near(b, pattern).is_some_and(|r| (r - b).abs() < 0.5));
+        if ed.is_new || ed.before.pictures.get(ed.pic).is_some_and(|p| on_rule(p, self.nb().pattern)) {
+            self.text_to_rule(page, ed.pic, f32::INFINITY);
+        }
         let empty = ed.text.trim().is_empty();
         if ed.is_new && (delete || empty) {
             self.nb_mut().pages[page] = ed.before;
@@ -246,5 +266,22 @@ impl PenNotesApp {
         if done || delete {
             self.finish_text(now, delete);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_sit_where_the_layout_says() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            // (Big enough for whole pixels not to matter.)
+            let galley = ui.painter().layout_no_wrap("x".into(), FontId::proportional(88.0), Color32::WHITE);
+            assert!((galley.rows[0].glyphs[0].pos.y / 88.0 - crate::text::BASELINE).abs() < 0.01);
+        });
+        out.textures_delta.clear();
     }
 }

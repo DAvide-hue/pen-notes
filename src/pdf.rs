@@ -101,7 +101,13 @@ fn page_content(nb: &Notebook, page: &Page, opts: PdfOptions, pic_names: &[Optio
             continue;
         }
         if let Some(card) = &pic.text {
-            let drawing = crate::text::drawing(card, pic.w);
+            let mut drawing = crate::text::drawing(card, pic.w);
+            // Letters as low as on the screen, so they sit on the rules here too.
+            for p in &mut drawing.prims {
+                if let crate::diagram::Prim::Text { at, size, .. } = p {
+                    at[1] += (crate::text::BASELINE - crate::diagram::PDF_BASELINE) * *size;
+                }
+            }
             let h = crate::text::height(card, pic.w).max(pic.h) + 4.0;
             crate::diagram::pdf_ops(&mut s, &drawing, pic.x, pic.y, pic.w + 8.0, h, PAGE_H, None);
             continue;
@@ -472,6 +478,18 @@ mod tests {
         let files = [save("Maths"), save("Maths"), save("Maths 2"), save("A/B"), save("A:B")];
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(files, ["Maths.pdf", "Maths 2.pdf", "Maths 2 2.pdf", "A-B.pdf", "A-B 2.pdf"]);
+    }
+
+    #[test]
+    fn typed_text_sits_as_low_as_on_the_screen() {
+        let mut nb = Library::sample().notebooks[0].clone();
+        let card = crate::model::TextCard::new("Bring the book");
+        let pic = Picture { id: "t".into(), x: 60.0, y: 100.0, w: 200.0, h: 20.0, diagram: None, text: Some(Box::new(card)), table: None };
+        let base = crate::tidy::text_base(&pic).unwrap();
+        nb.pages[0] = Page { pictures: vec![pic], ..Default::default() };
+        let opts = PdfOptions { background_color: false, background_pattern: false, margin: false };
+        let ops = page_content(&nb, &nb.pages[0], opts, &[None], &mut Vec::new());
+        assert!(ops.contains(&format!("1 0 0 1 60.00 {:.2} Tm (Bring the book)", fy(base))), "{ops}");
     }
 
     #[test]

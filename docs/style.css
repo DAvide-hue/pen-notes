@@ -47,4 +47,8 @@ a { color: var(--accent); }
   border-radius: 999px;
   padding: 8px 16px;
 }
+.links .main { background: var(--accent); border-color: var(--accent); color: var(--card); }
+figure { margin: 24px 0; }
+figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; }
+figcaption { color: var(--muted); font-size: 0.95rem; margin-top: 8px; }
 footer { color: var(--muted); font-size: 0.9rem; margin-top: 40px; }

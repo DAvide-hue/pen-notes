@@ -186,6 +186,14 @@ fn layout(card: &TextCard, width: f32) -> (Vec<Line>, f32) {
     (out, y)
 }
 
+/// Where letters sit, below the top of their line, × the font size (as egui draws them).
+pub const BASELINE: f32 = 0.93;
+
+/// Where the first line of the text sits, below the top of its box.
+pub fn first_baseline(card: &TextCard, width: f32) -> f32 {
+    layout(card, width).0.first().map_or(card.size, |l| l.size) * BASELINE
+}
+
 /// Height the text needs at this width, in points.
 pub fn height(card: &TextCard, width: f32) -> f32 {
     layout(card, width).1.max(card.size * LEADING)

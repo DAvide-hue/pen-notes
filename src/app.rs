@@ -749,7 +749,7 @@ impl PenNotesApp {
         // Screenshot test: draw with a pretend pen (see `test_pen`).
         if app.screenshot.is_some() && std::env::var("PEN_NOTES_TEST_PEN").is_ok() {
             let mut nb = Notebook::new("Pen test");
-            nb.pattern = if matches!(std::env::var("PEN_NOTES_TEST_PEN").as_deref(), Ok("tidy" | "math")) { Pattern::Lines } else { Pattern::Dots };
+            nb.pattern = if matches!(std::env::var("PEN_NOTES_TEST_PEN").as_deref(), Ok("tidy" | "tidy-part" | "math")) { Pattern::Lines } else { Pattern::Dots };
             nb.pages = vec![Page::default(), Page::default()];
             app.lib.notebooks.insert(0, nb);
             app.lib.current = 0;
@@ -2737,7 +2737,12 @@ impl PenNotesApp {
                     }
                     return;
                 }
-                if !self.move_selection_to_other_page(page, &before, now) && self.nb().pages[page] != before {
+                let elsewhere = self.move_selection_to_other_page(page, &before, now);
+                // A box of typed text let go close to a rule goes on it.
+                if let Some((page, pic)) = self.selected_text() {
+                    self.text_to_rule(page, pic, 0.3 * crate::model::LINE_SPACING);
+                }
+                if !elsewhere && self.nb().pages[page] != before {
                     self.push_undo(page, before);
                     self.touch(now);
                 }
@@ -3374,6 +3379,35 @@ impl PenNotesApp {
     fn tidy_page(&mut self, nb: usize, page: usize, now: f64) -> bool {
         let Some(before) = self.lib.notebooks.get(nb).and_then(|n| n.pages.get(page)).cloned() else { return false };
         let Some(after) = crate::tidy::tidy(&before, self.lib.notebooks[nb].pattern) else { return false };
+        self.put_tidied(nb, page, before, after, now);
+        true
+    }
+
+    /// Whether the selection has something to tidy: writing, or typed text that can go on the
+    /// rules. A clean shape has not.
+    fn can_tidy_selection(&self) -> bool {
+        let Some(sel) = &self.selection else { return false };
+        let Some(pg) = self.nb().pages.get(sel.page) else { return false };
+        let shape = |s: &Stroke| crate::shapes::editable(&s.points.iter().map(|p| pos2(p.x, p.y)).collect::<Vec<_>>()).is_some();
+        let ruled = self.nb().pattern != Pattern::Blank && pg.background.is_none() && pg.template.is_none();
+        sel.strokes.iter().filter_map(|&i| pg.strokes.get(i)).any(|s| !shape(s))
+            || ruled && sel.pictures.iter().filter_map(|&i| pg.pictures.get(i)).any(|p| p.text.is_some())
+    }
+
+    /// Tidies only what is selected; it stays selected.
+    fn tidy_selection(&mut self, now: f64) {
+        let Some(sel) = self.selection.clone() else { return };
+        let Some(before) = self.nb().pages.get(sel.page).cloned() else { return };
+        match crate::tidy::tidy_part(&before, self.nb().pattern, &sel.strokes, &sel.pictures) {
+            Some(after) => {
+                self.put_tidied(self.lib.current, sel.page, before, after, now);
+                self.show_toast_for("Tidied \u{00b7} Undo puts it back", now, 2.4);
+            }
+            None => self.show_toast_for("Nothing to tidy here", now, 1.6),
+        }
+    }
+
+    fn put_tidied(&mut self, nb: usize, page: usize, before: Page, after: Page, now: f64) {
         self.lib.notebooks[nb].pages[page] = after;
         self.tidy_anim = Some((self.lib.notebooks[nb].id.clone(), page, before.clone(), now));
         let id = self.lib.notebooks[nb].id.clone();
@@ -3382,7 +3416,6 @@ impl PenNotesApp {
         self.last_change = now;
         self.sync_dirty = true;
         self.lib.notebooks[nb].modified = now_ms();
-        true
     }
 
     fn paint_page_content_now(&mut self, ctx: &egui::Context, painter: &Painter, xf: &Xf, page: usize, thumbnail: bool) {
@@ -4389,6 +4422,27 @@ impl PenNotesApp {
             }
             // The screenshot shows where everything ended up, not the glide.
             self.tidy_anim = None;
+        }
+        if what == "tidy-part" {
+            // The same crooked lines and typed text on both pages; on the left the second line and
+            // the text are tidied, on the right they are only selected.
+            for page in 0..2 {
+                for (y, slope) in [(110.0, 0.05), (175.0, -0.06), (300.0, 0.04)] {
+                    for (k, n) in [5, 4, 6].into_iter().enumerate() {
+                        let x = 70.0 + 95.0 * k as f32;
+                        let w = Self::test_word(x, y, n, 14.0).into_iter().map(|p| pos2(p.x, p.y + slope * (p.x - 70.0))).collect();
+                        self.test_gesture(ctx, page, &wobble(w, 0.3), &[], true);
+                    }
+                }
+                let card = TextCard::new("Typed: bring the book\nand the pen");
+                let h = crate::text::height(&card, 200.0);
+                self.nb_mut().pages[page].pictures.push(Picture { id: new_id(), x: 70.0, y: 215.0, w: 200.0, h, diagram: None, text: Some(Box::new(card)), table: None });
+                self.selection = Some(Selection { page, strokes: vec![3, 4, 5], pictures: vec![0], joined: false });
+                if page == 0 {
+                    self.tidy_selection(ctx.input(|i| i.time));
+                    self.tidy_anim = None;
+                }
+            }
         }
         if what == "math" {
             // The same formulas on both pages, a little off the rules: a fraction written one over

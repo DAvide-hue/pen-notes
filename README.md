@@ -5,6 +5,17 @@ account, no subscription, no ads, no tracking.
 
 ![Two pages of handwritten physics notes in Pen Notes, with the pen case on the left, notebook tabs at the top and page numbers on the right](fastlane/metadata/android/en-US/images/phoneScreenshots/1.png)
 
+**[Download for Android](https://github.com/DAvide-hue/pen-notes/releases/latest/download/PenNotes.apk)** ·
+[Mac](https://github.com/DAvide-hue/pen-notes/releases/latest/download/Pen-Notes-mac.zip) ·
+[Windows](https://github.com/DAvide-hue/pen-notes/releases/latest/download/pen-notes-windows-x86_64.zip) ·
+[Linux](https://github.com/DAvide-hue/pen-notes/releases/latest/download/pen-notes-linux-x86_64.tar.gz)
+(how to open it the first time: [Install](#install))
+
+**Straighten crooked handwriting in one tap.** "Tidy this page" levels your own writing and puts it
+on the rules, formulas included; Undo puts it back.
+
+![A page of crooked handwriting; after "Tidy this page" every line is level and sits on the rules](docs/tidy.gif)
+
 ## What it does
 
 **Within reach**

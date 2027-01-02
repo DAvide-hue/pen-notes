@@ -625,6 +625,7 @@ impl PenNotesApp {
             Copy,
             Duplicate,
             Color,
+            Tidy,
             Delete,
             Edit,
             Symbol,
@@ -645,6 +646,9 @@ impl PenNotesApp {
             items.extend([(Do::Cut, "Cut"), (Do::Copy, "Copy"), (Do::Duplicate, "Duplicate")]);
             if self.selection_color().is_some() {
                 items.push((Do::Color, "Colour"));
+            }
+            if self.can_tidy_selection() {
+                items.push((Do::Tidy, "Tidy"));
             }
             if !self.selection_strokes().is_empty() {
                 items.push((Do::Symbol, "Save as symbol"));
@@ -722,6 +726,7 @@ impl PenNotesApp {
             Do::Copy => self.copy_selection(ctx, false, now),
             Do::Duplicate => self.duplicate_selection(now),
             Do::Color => self.selection_colors = Some(false),
+            Do::Tidy => self.tidy_selection(now),
             Do::Delete => self.delete_selection(now),
             Do::Symbol => self.save_selection_as_symbol(now),
             Do::Edit => {

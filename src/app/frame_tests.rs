@@ -518,3 +518,88 @@ fn with_no_connection_it_tries_again_in_an_hour() {
     assert!(crate::updates::is_due(checked, now_ms() + crate::updates::RETRY));
     assert_eq!(told(&r), None);
 }
+
+// ---------------------------------------------------------------- tidying a part; text on the rules
+
+/// How far the first line of the open notebook's first text box is from a rule.
+fn text_off_rule(r: &Rig) -> f32 {
+    let base = crate::tidy::text_base(&r.app.nb().pages[0].pictures[0]).unwrap();
+    (base - crate::tidy::rule_near(base, r.app.nb().pattern).unwrap()).abs()
+}
+
+#[test]
+fn only_what_is_selected_is_tidied() {
+    let mut r = Rig::computer();
+    r.a_and_b();
+    // Two crooked lines of words, each word a wavy stroke.
+    let word = |x: f32, y: f32| Stroke { brush: Brush::Felt, color: PEN_COLORS[0], width: 2.0, points: (0..40).map(|i| InkPoint { x: x + i as f32, y: y + 0.1 * i as f32 + 5.0 * (i as f32 * 0.9).sin(), w: 1.0 }).collect() };
+    let nb = r.app.nb_mut();
+    nb.pattern = Pattern::Lines;
+    nb.pages[0].pictures.clear();
+    nb.pages[0].strokes = [200.0, 300.0].iter().flat_map(|&y| (0..4).map(move |k| word(100.0 + 50.0 * k as f32, y + 5.0 * k as f32))).collect();
+    let before = r.app.nb().pages[0].clone();
+    r.app.selection = Some(Selection { page: 0, strokes: vec![4, 5, 6, 7], pictures: vec![], joined: false });
+    assert!(r.app.can_tidy_selection());
+    let now = r.t;
+    r.app.tidy_selection(now);
+    r.wait(1.0);
+    let after = r.app.nb().pages[0].clone();
+    assert_eq!(after.strokes[..4], before.strokes[..4]);
+    assert!((4..8).all(|i| after.strokes[i] != before.strokes[i]));
+    assert_eq!(r.app.selection.as_ref().map(|s| s.strokes.len()), Some(4), "still selected");
+    r.app.undo_redo(false, now);
+    assert_eq!(r.app.nb().pages[0], before);
+}
+
+#[test]
+fn a_clean_shape_has_nothing_to_tidy() {
+    let mut r = Rig::computer();
+    r.a_and_b();
+    r.app.nb_mut().pages[0].strokes = vec![line()];
+    r.app.selection = Some(Selection { page: 0, strokes: vec![0], pictures: vec![], joined: false });
+    assert!(!r.app.can_tidy_selection());
+}
+
+#[test]
+fn typed_text_starts_on_a_rule_and_stays_there_as_a_heading() {
+    let mut r = Rig::computer();
+    r.a_and_b();
+    r.app.nb_mut().pattern = Pattern::Lines;
+    r.app.nb_mut().pages[0].pictures.clear();
+    for y in [150.0, 163.0, 171.0] {
+        r.app.nb_mut().pages[0].pictures.clear();
+        r.app.new_text_at(0, pos2(100.0, y));
+        assert!(text_off_rule(&r) < 0.1);
+        r.app.text_editor.as_mut().unwrap().text = "# Lecture 4\nThe pendulum".into();
+        let now = r.t;
+        r.app.finish_text(now, false);
+        assert!(text_off_rule(&r) < 0.1);
+    }
+    // On blank paper it stays where it was put.
+    r.app.nb_mut().pattern = Pattern::Blank;
+    r.app.nb_mut().pages[0].pictures.clear();
+    r.app.new_text_at(0, pos2(100.0, 150.0));
+    let size = r.app.text_size;
+    assert!((r.app.nb().pages[0].pictures[0].y - (150.0 - size * 0.7)).abs() < 1e-3);
+}
+
+#[test]
+fn typed_text_let_go_near_a_rule_goes_on_it() {
+    let mut r = Rig::computer();
+    r.a_and_b();
+    r.app.nb_mut().pattern = Pattern::Lines;
+    let base = |r: &Rig| crate::tidy::text_base(&r.app.nb().pages[0].pictures[0]).unwrap();
+    let rule = crate::tidy::rule_near(300.0, Pattern::Lines).unwrap();
+    for (off, on_rule) in [(6.0, true), (-6.0, true), (13.0, false)] {
+        let was = r.app.nb().pages[0].clone();
+        r.app.selection = Some(Selection { page: 0, strokes: vec![], pictures: vec![0], joined: false });
+        r.app.active = Some(Active::Move { page: 0, last: Pos2::ZERO, before: was.clone(), start: Pos2::ZERO, at: 0.0, moved: true });
+        let d = rule + off - base(&r);
+        r.app.nb_mut().pages[0].pictures[0].y += d;
+        let now = r.t;
+        r.app.finish_active(now);
+        assert_eq!(text_off_rule(&r) < 0.1, on_rule, "{off}");
+        r.app.undo_redo(false, now);
+        assert_eq!(r.app.nb().pages[0], was, "one step to undo");
+    }
+}

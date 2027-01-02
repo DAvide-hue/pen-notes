@@ -1583,6 +1583,9 @@ fn text_em(s: &str) -> f32 {
         .sum()
 }
 
+/// In a PDF, where letters hung from their top sit below it, × the font size.
+pub const PDF_BASELINE: f32 = 0.75;
+
 /// The chart as PDF drawing commands, at (x, y) on a page of height `page_h` (PDF y goes up).
 pub fn pdf_ops(s: &mut String, drawing: &Drawing, x: f32, y: f32, w: f32, h: f32, page_h: f32, bg: Option<[u8; 4]>) {
     use std::fmt::Write as _;
@@ -1651,7 +1654,7 @@ pub fn pdf_ops(s: &mut String, drawing: &Drawing, x: f32, y: f32, w: f32, h: f32
                     };
                     // Baseline: PDF y goes up, so "top" means the text hangs below `at`.
                     let by = match va {
-                        -1 => ay - size * 0.75,
+                        -1 => ay - size * PDF_BASELINE,
                         0 => ay - size * 0.35,
                         _ => ay + size * 0.22,
                     };

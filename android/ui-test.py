@@ -5,11 +5,11 @@ Made for the "PenNotes_Tablet" virtual tablet (2560x1600, density 320, landscape
 android/emulator.sh starts. It WIPES the app's data on that device (pm clear) to start from the
 same notebook each time, so it refuses to run on anything but an emulator.
 
-    python3 android/ui-test.py [--no-install] [--only first|writing|layout|shelf]
+    python3 android/ui-test.py [--no-install] [--only first|writing|layout|tidy|shelf]
 
 "first" is the first start and how many taps the everyday things take, "writing" the page (ink,
 selection, typing, erasing), "layout" what is around it (the pen case, the page numbers, the
-tabs), "shelf" the notebooks and folders. All but "first" begin with the notebooks of
+tabs), "tidy" tidying what is selected, "shelf" the notebooks and folders. All but "first" and "tidy" begin with the notebooks of
 android/ui-test-library.json. Installs dist/PenNotes.apk first (unless --no-install). Screenshots
 of each step go to dist/ui-test/. Exit code 1 if a check fails. Only Python's standard library is
 needed. It makes adb run as root (the emulator allows it), to put those notebooks in place and for
@@ -307,6 +307,45 @@ def no_crash(pid):
     check("no crash, same process all along", not crashed and sh(f"pidof {PKG}").strip() == pid, crashed[0] if crashed else "")
 
 
+def tidying():
+    """Two crooked lines of writing: only the one circled with the lasso is tidied."""
+    fresh_start("90-tidy-tour", notebooks=False)
+    pid = sh(f"pidof {PKG}").strip()
+    keys("KEYCODE_ESCAPE")
+    time.sleep(0.6)
+    words = [450, 650, 850]
+    for base in (520, 760):
+        for x0 in words:
+            stylus_path([(x0 + 6 * i, round(base + 0.07 * (x0 + 6 * i - words[0]) - 20 * (1 + math.sin(i * 0.9)))) for i in range(24)])
+    time.sleep(0.8)
+
+    def low(s, base):
+        """The lowest point of each word of a line."""
+        return [max((y for y in range(base - 70, base + 70) for x in range(x0 - 4, x0 + 146, 2) if s.bright(x, y)), default=0) for x0 in words]
+
+    before = Shot("91-crooked")
+    stylus_tap(*TOOLS["lasso"])
+    time.sleep(0.4)
+    corners = [(400, 660), (1040, 660), (1040, 860), (400, 860), (400, 660)]
+    stylus_path([(ax + (bx - ax) * i // 12, ay + (by - ay) * i // 12) for (ax, ay), (bx, by) in zip(corners, corners[1:]) for i in range(12)])
+    time.sleep(0.8)
+    s = Shot("92-circled")
+    items = menu_items(before, s, 230, 560, 1700, 1000)
+    check("writing circled with the lasso can be tidied", len(items) == 7, f"{len(items)} items")
+    if len(items) == 7:
+        tap(*items[4])  # Cut | Copy | Duplicate | Colour | Tidy | Save as symbol | Delete
+        time.sleep(1)
+        keys("KEYCODE_ESCAPE")
+        s = Shot("93-tidied")
+        was, now = low(before, 760), low(s, 760)
+        check("the circled line is level", max(was) - min(was) > 15 and max(now) - min(now) <= 5, f"{was} -> {now}")
+        check("the other line stays as it was", low(s, 520) == low(before, 520), f"{low(s, 520)}")
+        keys("KEYCODE_CTRL_LEFT", "KEYCODE_Z")
+        back = low(Shot("94-undone"), 760)
+        check("one undo puts it back", max(abs(a - b) for a, b in zip(back, was)) <= 1, f"{back}")
+    check("no crash, same process all along (tidy)", sh(f"pidof {PKG}").strip() == pid)
+
+
 def main():
     if sh("getprop ro.kernel.qemu").strip() != "1":
         sys.exit("Not an emulator: this test wipes the app's data, so it only runs on one.")
@@ -315,7 +354,7 @@ def main():
     adb("root")
     adb("wait-for-device")
     only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""
-    for name, part in [("first", first), ("writing", writing), ("layout", layout), ("shelf", shelf)]:
+    for name, part in [("first", first), ("writing", writing), ("layout", layout), ("tidy", tidying), ("shelf", shelf)]:
         if only in ("", name):
             part()
     failed = [n for n, ok in results if not ok]
@@ -447,8 +486,8 @@ def layout():
         time.sleep(0.8)
         s = Shot("57d-line-selected")
         items = menu_items(s2, s, 1300, 1000, 2500, 1130)
-        check("a selected line has six things to do", len(items) == 6, f"{len(items)} items")
-        if len(items) == 6:
+        check("a selected line has seven things to do", len(items) == 7, f"{len(items)} items")
+        if len(items) == 7:
             tap(*items[3])
             time.sleep(0.6)
             Shot("57e-colours")
