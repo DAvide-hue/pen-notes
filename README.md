@@ -66,7 +66,8 @@ account, no subscription, no ads, no tracking.
 - **Tidy pages**: crooked lines are levelled, lined up and evenly spaced (on the rules on lined
   paper), drawings keep their place, and formulas stay whole: a fraction written one over the
   other, exponents, indices and the limits of a sum go with their line. From the menu of the page, or by
-  itself when you turn the page.
+  itself when you turn the page. Circle a part with the lasso to tidy only that.
+- Typed text starts on a rule (or on the grid), next to the handwriting.
 - Editable charts: function plots, Bode, Nyquist, step response, pole–zero, root locus and phase
   portraits, with your own colours and trajectories.
 - My symbols (from the insert button, like charts): draw Σ, α, ∫ or a logo once, insert it anywhere.
